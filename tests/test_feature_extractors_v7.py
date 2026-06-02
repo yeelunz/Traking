@@ -243,8 +243,8 @@ def test_tab_v7_strict_mode_keeps_unscaled_when_lookup_misses(monkeypatch):
 
 def test_latest_aliases_point_to_current_extractors_and_dims():
     assert FEATURE_EXTRACTOR_REGISTRY.get("tab_latest") is FEATURE_EXTRACTOR_REGISTRY.get("tab_v7")
-    assert FEATURE_EXTRACTOR_REGISTRY.get("tsc_latest") is FEATURE_EXTRACTOR_REGISTRY.get("tsc_v4")
+    assert FEATURE_EXTRACTOR_REGISTRY.get("tsc_latest") is not FEATURE_EXTRACTOR_REGISTRY.get("tsc_v4")
 
     assert _infer_texture_embedding_dim("tab_latest", {}, {}) == 8
-    assert _infer_texture_embedding_dim("tsc_latest", {}, {}) == 5
+    assert _infer_texture_embedding_dim("tsc_latest", {}, {}) == 3
     assert _infer_texture_embedding_dim("tab_v7_GM", {}, {}) == 0

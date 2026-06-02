@@ -353,6 +353,15 @@ def resolve_depth_scale_for_video(video_path: str | None) -> DepthScaleEstimate 
     return None
 
 
+def clear_depth_scale_cache() -> int:
+    try:
+        currsize = int(resolve_depth_scale_for_video.cache_info().currsize)
+    except Exception:
+        currsize = 0
+    resolve_depth_scale_for_video.cache_clear()
+    return currsize
+
+
 def scale_predictions_to_cm(
     samples: Sequence[FramePrediction],
     depth_scale: DepthScaleEstimate | None,
@@ -497,5 +506,6 @@ __all__ = [
     "estimate_depth_scale_for_video_no_rules",
     "precompute_depth_scale_lookup_for_videos",
     "resolve_depth_scale_for_video",
+    "clear_depth_scale_cache",
     "scale_predictions_to_cm",
 ]

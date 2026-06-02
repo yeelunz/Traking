@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import os
 from typing import Any, Dict, Optional, Tuple
 
@@ -13,6 +14,42 @@ except Exception:  # pragma: no cover
     cv2 = None  # type: ignore
 
 _YOLO_MODEL_CACHE: Dict[str, Any] = {}
+
+
+def _release_torch_module_init_bbox(module: Any) -> None:
+    if module is None:
+        return
+    try:
+        to_fn = getattr(module, "to", None)
+        if callable(to_fn):
+            to_fn("cpu")
+    except Exception:
+        pass
+    inner_model = getattr(module, "model", None)
+    if inner_model is not None:
+        try:
+            to_fn = getattr(inner_model, "to", None)
+            if callable(to_fn):
+                to_fn("cpu")
+        except Exception:
+            pass
+
+
+def clear_yolo_model_cache() -> int:
+    released = 0
+    for _cache_key, model in list(_YOLO_MODEL_CACHE.items()):
+        _release_torch_module_init_bbox(model)
+        released += 1
+    _YOLO_MODEL_CACHE.clear()
+    gc.collect()
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    return released
 
 
 def _resolve_weights_path(weights: str) -> str:

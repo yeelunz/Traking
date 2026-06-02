@@ -32,7 +32,6 @@ Jinja2==3.1.6
 joblib==1.5.3
 kiwisolver==1.5.0
 lazy-loader==0.5
-lightgbm==4.6.0
 linecache2==1.0.0
 llvmlite==0.47.0
 markdown-it-py==4.0.0
@@ -70,6 +69,7 @@ rich==15.0.0
 safetensors==0.7.0
 scikit-image==0.26.0
 scikit-learn==1.8.0
+shap==0.50.0
 scipy==1.17.1
 seaborn==0.13.2
 setuptools==82.0.1; python_version >= '3.12'

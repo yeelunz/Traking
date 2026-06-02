@@ -4,7 +4,7 @@
 
 重點原則：
 
-- `tab_*` 給 tabular classifier 用，例如 RF / XGBoost / LightGBM / TabPFN。
+- `tab_*` 給 tabular classifier 用，例如 RF / XGBoost / TabPFN。
 - `tsc_*` 給 time-series classifier 用，例如 MultiRocket / PatchTST / TimeMachine。
 - 這份文件以「實際程式行為」為準，而不是只看 class docstring。少數舊 docstring 的步數或維度描述已經過時。
 
@@ -23,6 +23,8 @@
 | `tab_v5_lite` | 30 | 15D MOMENT motion | 無 | 15D ConvNeXt | 是 | raw pixel |
 | `tab_v6` | 33 | 12D MOMENT motion | 10D static v4 | 11D ConvNeXt | 是 | motion/static 轉 cm |
 | `tab_v6_lite` | 30 | 15D MOMENT motion | 無 | 15D ConvNeXt | 是 | motion 轉 cm |
+| `tab_v7` | 24 | 8D MOMENT motion | 8D static v7 | 8D ConvNeXt | 是 | motion/static 轉 cm |
+| `tab_v8` | 20 | 8D MOMENT motion | 4D static v8 (simple avg) | 8D ConvNeXt | 是 | motion/static 轉 cm |
 
 ### Time-Series 家族
 
@@ -857,34 +859,274 @@ base channels 保持 12 個：
 - 你要跑 TSC 主線
 - 又希望不同影片的 displacement / size / area 能以實際尺度比較
 
+## 4.15 `tab_v7`
+
+### 核心設計
+
+`tab_v7` 是過渡設計，目的是準備更簡潔的特徵集。
+
+輸出：
+
+- motion 8D MOMENT motion
+- static 8D（簡化：只保留 CSA 與 EQ_DIAM 的 mean/std）
+- texture 8D ConvNeXt
+
+總共 24D。
+
+### 和 `tab_v6` 的關鍵差別
+
+相對 `tab_v6` 的 10D static，`tab_v7` 砍掉：
+
+- `circularity_mean`、`circularity_std`
+- `aspect_ratio_mean`、`aspect_ratio_std`
+
+只保留：
+
+- `csa_mean`、`csa_std`
+- `eq_diam_mean`、`eq_diam_std`
+
+motion 與 texture 與 v6 保持一致。
+
+### 設計理由
+
+1. Circularity 和 aspect ratio 在實踐中判別能力有限
+2. 移除這四個字段後，模型更專注於核心幾何： 面積與直徑
+3. 維度更簡潔（24D vs 33D）
+4. 保留所有 pixel/cm 尺度校正
+
+### 優點
+
+- 維度更緊湊
+- 仍保留尺度校正的優點
+- 特徵更集中
+
+### 缺點
+
+- 捨棄了一些可能有用的形狀信息
+- 需要實驗驗證移除后的性能影響
+
+### 適合何時用
+
+- 你想嘗試更簡潔的幾何特徵集
+- 你傾向於讓 motion / texture 主導分類
+- 想要更輕的整體特徵體積
+
+## 4.16 `tab_v8` **【新】簡化的幾何特徵（前 30% 高置信幀的簡單平均）**
+
+### 核心設計
+
+`tab_v8` 是 `tab_v7` 的進化版，專注於**簡化幾何特徵並應用置信度篩選器**。
+
+輸出：
+
+- motion 8D MOMENT motion（與 v7 相同）
+- static 4D（only CSA mean/std 與 EQ_DIAM mean/std，計算方式改變）
+- texture 8D ConvNeXt（與 v7 相同）
+
+總共 20D。
+
+### 幾何特徵計算的簡化設計
+
+#### V7 與之前的邏輯（8D 幾何特徵）：
+
+```
+包含 4 對統計：CSA、EQ_DIAM、aspect_ratio、circularity
+共 8D
+```
+
+#### V8 的新邏輯（4D 幾何特徵 + 8D 深度特徵，不同聚合方式）：
+
+```
+幾何特徵（Geometry）：
+1. 篩選有有效 segmentation 且 area > 0 的樣本
+2. 計算前 30% 高置信幀的門檻
+3. 篩選 confidence >= threshold 的幀
+4. 對篩選出的幀計算簡單平均（不加權）
+共 4D（CSA mean/std + EQ_DIAM mean/std）
+
+深度特徵（Texture）：
+1. 篩選有有效 segmentation 的樣本
+2. 計算前 30% 高置信幀的門檻
+3. 篩選出前 30% 高置信幀
+4. 提取 ROI 和 CNN 嵌入
+5. 使用 confidence 進行加權聚合（不是簡單平均）
+共 8D（CNN features）
+
+Motion：
+保持與 V7 一致
+共 8D（MOMENT embeddings）
+```
+
+### 直觀例子
+
+工業超聲影片中：
+
+- 第 1-3 幀：良好檢測（confidence 0.95, 0.92, 0.88）→ CSA=1000px²
+- 第 4-7 幀：中等檢測（confidence 0.75, 0.72, 0.70, 0.65）→ CSA=950px²
+- 第 8-10 幀：差檢測（confidence 0.3, 0.2, 0.1）→ CSA=850px²
+
+10 幀影片，前 30% = ceil(10 * 0.30) = 3 幀
+按置信度排序，選出前 3 高的幀（confidence 0.95, 0.92, 0.88）
+
+V8 會計算這 3 幀的簡單平均（無置信加權）：
+```
+csa_mean = (1000 + 1000 + 1000) / 3 = 1000 px²
+```
+
+如果是全部 10 幀的簡單平均：
+```
+csa_mean = (1000 + 950 + 950 + 950 + 850 + 850 + 850) / 7 ≈ 928 px²
+```
+
+### 設計理由
+
+1. **簡潔性**：只保留最核心的 2 個幾何量（CSA + EQ_DIAM）
+2. **穩健性**：簡單平均比複雜加權更不易過擬合，專注於最高品質的檢測
+3. **置信度導向**：篩選前 30% 高置信幀，確保只用最可靠的檢測結果
+4. **可解釋性**：每個特徵對應明確的物理量
+5. **維度效率**：20D vs 24D（V7）或 33D（V6），降低過擬合風險
+
+### 邊界情況處理
+
+- **無 segmentation**：返回零向量（0.0）
+- **面積為 0**：樣本被過濾，不參與計算
+- **單一 usable frame**：該幀自動被選中（top 30% 至少選 1 幀），返回其值（std=0）
+- **全 usable frames**：依照置信度篩選出前 30%，計算其簡單平均和標準差
+- **None 置信度**：視為 1.0（最高置信度）
+
+### 性能影響預期
+
+| 場景 | 預期結果 |
+| --- | --- |
+| 模型資料量中等 | ↑ 維度更低，過擬合風險降低 |
+| 幾何特徵為輔助訊號 | ↔ 影響可能不大，但質量更高 |
+| 需要高可解釋性 | ↑ 只有 2 個幾何量，易於分析 |
+| 檢測質量不一致 | ↑ 篩選高置信幀，減少噪聲 |
+
+### 與 V7 的對比
+
+| 特性 | V7 | V8 |
+| --- | --- | --- |
+| Geometry dim | 8D | 4D |
+| Geometry 計算方式 | 全影片統計 | 篩選前 30% 高置信幀 → 簡單平均 |
+| Texture dim | 8D | 8D |
+| Texture 計算方式 | 全影片 detection_score 加權 | 篩選前 30% 高置信幀 → confidence 加權 |
+| Motion dim | 8D | 8D |
+| 移除特徵 | aspect_ratio, circularity | aspect_ratio, circularity |
+| Total dim | 24D | 20D |
+| 尺度校正 | 有（cm） | 有（cm） |
+| 複雜度 | 簡單 | 簡單（進一步簡化） |
+
+### 優點
+
+- **最簡潔的幾何特徵集**：只保留 CSA 和 EQ_DIAM（4D）
+- **計算簡單**：直接平均，無複雜邏輯
+- **維度輕量**：20D，適合小樣本場景
+- **高可解釋性**：特徵各代表明確物理量
+
+### 缺點
+
+- **失去置信度加權**：不區分檢測質量高低幀
+- **信息丟失**：V7 的 circularity/aspect ratio 在某些情況下可能有用
+- **與深度不一致**：深度仍使用置信聚合，幾何使用簡單平均
+
+### 配置參數
+
+```python
+ext = MotionStaticV8FeatureExtractor(params={
+    "texture_mode": "freeze",
+    "texture_pooling": "mean",
+    "confidence_percentile": 0.30,  # 可自訂，預設 30%
+    "depth_scale_lookup": {...},    # 尺度校正表
+})
+```
+
+### 適合何時用
+
+**推薦使用：**
+- 你希望特徵最簡潔（20D）
+- 影片中檢測质量變異大
+- confidence 信息充分可靠
+- 傾向讓 motion/texture 主導分類
+
+**謹慎使用：**
+- confidence 計算方式不明確
+- 幾何特徵是核心分類信號（此時用 tab_v6 更安全）
+- 需要最大化向後兼容性（v7/v6 更成熟）
+
+### 未來迭代方向
+
+- 研究信心度 threshold 的最優值（目前固定 30%）
+- 試驗其他加權策略（e.g., 軟加權 vs 硬過濾）
+- 擴展到 motion/texture 的信心度加權（目前只有 geometry）
+
+
+
+### 適合何時用
+
+- 你要跑 TSC 主線
+- 又希望不同影片的 displacement / size / area 能以實際尺度比較
+
 ## 5. 實際推薦路線
 
-### 推薦 1：一般 tabular 主線
+### 推薦 1：目前最正式的 tabular 主線
 
 選 `tab_v6`
 
 原因：
 
 - motion 已升級成 MOMENT
-- static 還在，保留幾何與形狀資訊
-- texture 也是現代 backbone
+- static 仍保留 10D（完整的幾何形狀摘要）
+- texture 也是現代 ConvNeXt
 - 多資料來源時能做 pixel/cm 一致化
+- 代碼成熟，經過多次驗證
 
-### 推薦 2：如果你想先做最穩 baseline
+### 推薦 1B：若想要更簡潔的幾何特徵集（新選項）
+
+選 `tab_v8` 
+
+原因：
+
+- 維度最輕（20D vs 33D）
+- 信心度加權的幾何特徵更穩定
+- 仍保留 MOMENT motion 與 ConvNeXt texture
+- 智能降噪，自動利用 detection confidence
+- 特別適合檢測品質不穩定的影片
+
+### 推薦 2：如果你不想要信心度加權，但想要簡潔幾何
+
+選 `tab_v7`
+
+原因：
+
+- 比 v6 簡潔（24D vs 33D）
+- 全影片計算，無信心度依賴
+- 仍保留尺度校正
+- 作為 v8 的折衷方案
+
+### 推薦 3：如果你想先做最穩 baseline
 
 選 `tab_v4`
 
 原因：
 
-- 維度中等
-- 沒有 MOMENT 的額外依賴
-- feature 結構很平衡
+- motion 與 static 都是成熟手工特徵
+- 維度中等（36D）
+- 沒有 MOMENT/confidence 的額外複雜性
+- 特徵結構很平衡
 
-### 推薦 3：如果你只想要一個超輕量可解釋 baseline
+### 推薦 4：如果你想要最輕量可解釋 baseline
 
 選 `tab_v3_lite`
 
-### 推薦 4：如果你要完整保留時間軸
+原因：
+
+- 不需要 GPU
+- 所有特徵都是 hand-crafted，易於理解
+- 維度低（33D）
+- 小資料通常很穩
+
+### 推薦 5：如果你要完整保留時間軸
 
 選 `tsc_v4`
 
@@ -893,8 +1135,17 @@ base channels 保持 12 個：
 - 比 `tsc_v2_extend` 精簡
 - 比 `tsc_v3_lite` texture 強
 - 多了尺度校正，跨影片更一致
+- 保留時間序列的完整信息
 
-### 推薦 5：如果你只想做不吃 GPU 的 TSC baseline
+### 推薦 6：如果你只想做不吃 GPU 的 TSC baseline
+
+選 `tsc_v3_lite`
+
+原因：
+
+- 輕量
+- 不依賴深度模型
+- 基準線價值高
 
 選 `tsc_v3_lite`
 

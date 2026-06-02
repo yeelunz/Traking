@@ -155,7 +155,6 @@ def _extract_ts_channels_v4(
     return timeline[resample_idx, :].T.astype(np.float32)
 
 
-@register_feature_extractor("tsc_latest")
 @register_feature_extractor("tsc_v4")
 class TimeSeriesV4FeatureExtractor(TimeSeriesV3ProFeatureExtractor):
     """TSC v4 extractor.

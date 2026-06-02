@@ -1,0 +1,3 @@
+[submodule "libs/MultiRocket"]
+	path = libs/MultiRocket
+	url = https://github.com/ChangWeiTan/MultiRocket

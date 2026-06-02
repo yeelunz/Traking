@@ -74,8 +74,9 @@ def test_tsc_v4_extract_video_uses_scaled_samples(monkeypatch):
 
 def test_engine_infers_texture_embedding_dim_for_tsc_v4():
     assert _infer_texture_embedding_dim("tsc_v4", {}, {}) == 5
-    assert _infer_texture_embedding_dim("tsc_latest", {}, {}) == 5
+    assert _infer_texture_embedding_dim("tsc_latest", {}, {}) == 3
 
 
-def test_tsc_latest_alias_is_registered_to_v4():
-    assert FEATURE_EXTRACTOR_REGISTRY.get("tsc_latest") is FEATURE_EXTRACTOR_REGISTRY.get("tsc_v4")
+def test_tsc_latest_alias_is_registered_to_v5():
+    assert FEATURE_EXTRACTOR_REGISTRY.get("tsc_latest") is not None
+    assert FEATURE_EXTRACTOR_REGISTRY.get("tsc_latest") is not FEATURE_EXTRACTOR_REGISTRY.get("tsc_v4")

@@ -5,6 +5,7 @@ import csv
 import json
 import math
 import os
+import sys
 from itertools import combinations
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -15,6 +16,12 @@ from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tracking.utils.fallback_stats import compute_roi_fallback_stats_from_trace
 
 
 def _sanitize(obj: Any) -> Any:
@@ -263,12 +270,15 @@ def _build_loso_combined(
 
     accuracy = (tp + tn) / total
     precision = tp / (tp + fp) if (tp + fp) > 0 else 0.0
-    recall = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-    specificity = tn / (tn + fp) if (tn + fp) > 0 else 0.0
-    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) > 0 else 0.0
-    tpr = tp / (tp + fn) if (tp + fn) > 0 else 0.0
-    tnr = tn / (tn + fp) if (tn + fp) > 0 else 0.0
-    balanced = (tpr + tnr) / 2
+    recall = tp / (tp + fn) if (tp + fn) > 0 else None
+    specificity = tn / (tn + fp) if (tn + fp) > 0 else None
+    f1 = (
+        2 * precision * recall / (precision + recall)
+        if recall is not None and (precision + recall) > 0
+        else 0.0
+    )
+    balanced_parts = [v for v in (recall, specificity) if v is not None]
+    balanced = sum(balanced_parts) / len(balanced_parts) if balanced_parts else None
 
     # Compute AUC-ROC from combined predictions across all LOSO folds.
     # Each fold predicts a held-out subject, so the union of all fold predictions
@@ -330,6 +340,7 @@ def _build_loso_combined(
         "balanced_accuracy": balanced,
         "precision_positive": precision,
         "recall_positive": recall,
+        "sensitivity": recall,
         "specificity": specificity,
         "f1_positive": f1,
         "roc_auc": roc_auc,
@@ -362,10 +373,11 @@ def _to_float_list(values: Any) -> Optional[List[float]]:
     return out
 
 
-def _rows_to_feature_map(rows: Any) -> Dict[str, float]:
+def _rows_to_feature_maps(rows: Any) -> Tuple[Dict[str, float], Dict[str, float]]:
     if not isinstance(rows, list):
-        return {}
-    fmap: Dict[str, float] = {}
+        return {}, {}
+    shap_map: Dict[str, float] = {}
+    helpful_map: Dict[str, float] = {}
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -378,24 +390,29 @@ def _rows_to_feature_map(rows: Any) -> Dict[str, float]:
         else:
             name = str(name_raw)
         try:
-            val = float(row.get("importance", 0.0))
+            val = float(row.get("mean_abs_shap", row.get("shap", row.get("importance", 0.0))))
         except Exception:
             val = 0.0
-        fmap[name] = val
-    return fmap
+        shap_map[name] = val
+        if row.get("helpful_delta") is not None:
+            try:
+                helpful_map[name] = float(row.get("helpful_delta"))
+            except Exception:
+                pass
+    return shap_map, helpful_map
 
 
-def _extract_feature_map_from_payload(payload: Optional[Dict[str, Any]]) -> Tuple[Dict[str, float], Optional[str]]:
+def _extract_feature_map_from_payload(payload: Optional[Dict[str, Any]]) -> Tuple[Dict[str, float], Dict[str, float], Optional[str]]:
     if not isinstance(payload, dict) or not payload:
-        return {}, None
+        return {}, {}, None
 
-    candidates: List[Tuple[str, Dict[str, float]]] = []
+    candidates: List[Tuple[str, Dict[str, float], Dict[str, float]]] = []
 
     model_reported = payload.get("model_reported")
     if isinstance(model_reported, dict):
-        fmap = _rows_to_feature_map(model_reported.get("importances"))
+        fmap, hmap = _rows_to_feature_maps(model_reported.get("importances"))
         if fmap:
-            candidates.append(("feature_importance.model_reported", fmap))
+            candidates.append(("feature_importance.model_reported", fmap, hmap))
 
     classifier_specific = payload.get("classifier_specific")
     if isinstance(classifier_specific, dict):
@@ -406,34 +423,35 @@ def _extract_feature_map_from_payload(payload: Optional[Dict[str, Any]]) -> Tupl
         for key in preferred_keys:
             section = classifier_specific.get(key)
             if isinstance(section, dict):
-                fmap = _rows_to_feature_map(section.get("importances"))
+                fmap, hmap = _rows_to_feature_maps(section.get("importances"))
                 if fmap:
-                    candidates.append((f"feature_importance.classifier_specific.{key}", fmap))
+                    candidates.append((f"feature_importance.classifier_specific.{key}", fmap, hmap))
         for key, section in classifier_specific.items():
             if key in preferred_keys or not isinstance(section, dict):
                 continue
-            fmap = _rows_to_feature_map(section.get("importances"))
+            fmap, hmap = _rows_to_feature_maps(section.get("importances"))
             if fmap:
-                candidates.append((f"feature_importance.classifier_specific.{key}", fmap))
+                candidates.append((f"feature_importance.classifier_specific.{key}", fmap, hmap))
 
     model_agnostic = payload.get("model_agnostic")
     if isinstance(model_agnostic, dict):
-        fmap = _rows_to_feature_map(model_agnostic.get("importances"))
+        fmap, hmap = _rows_to_feature_maps(model_agnostic.get("importances"))
         if fmap:
-            candidates.append(("feature_importance.model_agnostic", fmap))
+            candidates.append(("feature_importance.model_agnostic", fmap, hmap))
 
     if not candidates:
-        return {}, None
+        return {}, {}, None
 
-    # Prefer classifier-specific explanations, then model-reported, then model-agnostic.
+    # Prefer SHAP/model-agnostic explanations when available; model-reported
+    # tree impurity importances are only a fallback for older runs.
     source_order = {
-        "feature_importance.classifier_specific.tree_model_feature_importances": 0,
+        "feature_importance.model_agnostic": 0,
         "feature_importance.classifier_specific.tabpfn_extensions_interpretability": 1,
-        "feature_importance.model_reported": 2,
-        "feature_importance.model_agnostic": 3,
+        "feature_importance.classifier_specific.tree_model_feature_importances": 2,
+        "feature_importance.model_reported": 3,
     }
     candidates.sort(key=lambda item: source_order.get(item[0], 10))
-    return candidates[0][1], candidates[0][0]
+    return candidates[0][1], candidates[0][2], candidates[0][0]
 
 
 def _aligned_feature_importances(
@@ -498,13 +516,23 @@ def _build_feature_importance_view(
     keys: Sequence[str],
     importances: Sequence[float],
     *,
+    helpful: Optional[Dict[str, float]] = None,
     top_n: int = 10,
     meta: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     if not keys or not importances:
         return None
     pairs = [
-        {"feature": str(k), "importance": float(v)}
+        {
+            "feature": str(k),
+            "importance": float(v),
+            "shap": float(v),
+            "helpful_delta": (
+                float(helpful[str(k)])
+                if isinstance(helpful, dict) and helpful.get(str(k)) is not None
+                else None
+            ),
+        }
         for k, v in zip(keys, importances)
     ]
     if not pairs:
@@ -520,6 +548,7 @@ def _build_feature_importance_view(
     return {
         "top": desc[:top_n],
         "bottom": asc[:top_n],
+        "all": desc,
         "meta": meta or {},
     }
 
@@ -529,13 +558,16 @@ def _single_feature_importance_view(classification: Optional[Dict[str, Any]]) ->
         return None
 
     fi_payload = classification.get("feature_importance_data")
-    fmap, source = _extract_feature_map_from_payload(fi_payload if isinstance(fi_payload, dict) else None)
+    fmap, hmap, source = _extract_feature_map_from_payload(fi_payload if isinstance(fi_payload, dict) else None)
 
     if not fmap:
         artefacts = classification.get("artefacts")
+        if isinstance(artefacts, dict) and artefacts.get("feature_importance_deferred"):
+            return None
         fmap, source = _feature_importance_map_from_artifacts(
             artefacts if isinstance(artefacts, dict) else None
         )
+        hmap = {}
 
     if not fmap:
         return None
@@ -545,6 +577,7 @@ def _single_feature_importance_view(classification: Optional[Dict[str, Any]]) ->
     return _build_feature_importance_view(
         keys,
         values,
+        helpful=hmap,
         top_n=10,
         meta={"mode": "single", "source": source or "unknown"},
     )
@@ -555,6 +588,7 @@ def _loso_feature_importance_view(
     entries: Dict[str, Dict[str, Any]],
 ) -> Optional[Dict[str, Any]]:
     fold_maps: List[Dict[str, float]] = []
+    fold_helpful_maps: List[Dict[str, float]] = []
     key_order: List[str] = []
     key_seen: set[str] = set()
     total_folds = 0
@@ -571,14 +605,18 @@ def _loso_feature_importance_view(
         exp_path = Path(raw_entry["path"])
 
         fi_payload = load_json(exp_path / "classification" / "feature_importance.json") or {}
-        fmap, _ = _extract_feature_map_from_payload(fi_payload)
+        fmap, hmap, _ = _extract_feature_map_from_payload(fi_payload)
         if not fmap:
             art = load_json(exp_path / "classification" / "artefacts.json") or {}
+            if isinstance(art, dict) and art.get("feature_importance_deferred"):
+                continue
             fmap, _ = _feature_importance_map_from_artifacts(art)
+            hmap = {}
         if not fmap:
             continue
 
         fold_maps.append(fmap)
+        fold_helpful_maps.append(hmap)
         used_folds += 1
         for key_str in fmap.keys():
             if key_str not in key_seen:
@@ -589,15 +627,24 @@ def _loso_feature_importance_view(
         return None
 
     mean_values: List[float] = []
+    mean_helpful: Dict[str, float] = {}
     for key in key_order:
         total = 0.0
         for fmap in fold_maps:
             total += float(fmap.get(key, 0.0))
         mean_values.append(total / float(used_folds))
+        helpful_vals = [
+            float(hmap[key])
+            for hmap in fold_helpful_maps
+            if isinstance(hmap, dict) and hmap.get(key) is not None
+        ]
+        if helpful_vals:
+            mean_helpful[key] = sum(helpful_vals) / float(len(helpful_vals))
 
     return _build_feature_importance_view(
         key_order,
         mean_values,
+        helpful=mean_helpful,
         top_n=10,
         meta={
             "mode": "loso_mean",
@@ -625,12 +672,213 @@ def first_value(obj: Dict) -> Optional[Dict]:
     return None
 
 
+def first_item(obj: Dict) -> Tuple[Optional[str], Optional[Dict]]:
+    if not isinstance(obj, dict):
+        return None, None
+    for key, value in obj.items():
+        if isinstance(value, dict):
+            return str(key), value
+    return None, None
+
+
+def _frame_indices_from_per_frame_metrics(path: Path) -> Optional[List[int]]:
+    data = load_json(path)
+    if not isinstance(data, dict):
+        return None
+    frames: List[int] = []
+    for key in data.keys():
+        try:
+            frames.append(int(key))
+        except Exception:
+            continue
+    return sorted(set(frames)) or None
+
+
+def _detection_eval_frames_by_video(exp_path: Path, model_label: Optional[str]) -> Dict[str, List[int]]:
+    metrics_root = exp_path / "test" / "detection" / "metrics"
+    if not metrics_root.exists():
+        return {}
+
+    patterns = [f"{model_label}_per_frame.json"] if model_label else ["*_per_frame.json"]
+    out: Dict[str, List[int]] = {}
+    for pattern in patterns:
+        for per_frame_path in metrics_root.rglob(pattern):
+            frames = _frame_indices_from_per_frame_metrics(per_frame_path)
+            if not frames:
+                continue
+            try:
+                video_key = per_frame_path.parent.relative_to(metrics_root).as_posix()
+            except Exception:
+                video_key = per_frame_path.parent.name
+            if video_key:
+                out[video_key] = frames
+                out.setdefault(Path(video_key).name, frames)
+    return out
+
+
+def _video_key_from_roi_trace_path(
+    trace_path: Path,
+    predictions_root: Path,
+    model_label: Optional[str],
+) -> Optional[str]:
+    try:
+        parts = trace_path.relative_to(predictions_root).parts
+    except Exception:
+        return None
+    if len(parts) < 4:
+        return None
+
+    model_idx: Optional[int] = None
+    if model_label:
+        for idx, part in enumerate(parts[:-1]):
+            if part == model_label:
+                model_idx = idx
+                break
+        if model_idx is None:
+            return None
+    if model_idx is None and len(parts) >= 4:
+        # Expected layout: predictions/{seg_model}/{det_model}/{video_key...}/roi_trace.json
+        model_idx = 1
+
+    video_parts = parts[model_idx + 1 : -1]
+    if not video_parts:
+        return None
+    return "/".join(video_parts)
+
+
+def _roi_fallback_stats_from_segmentation_traces(
+    exp_path: Path,
+    model_label: Optional[str] = None,
+) -> Tuple[Optional[Dict], Dict[str, Dict]]:
+    predictions_root = exp_path / "test" / "segmentation" / "predictions"
+    if not predictions_root.exists():
+        return None, {}
+
+    eval_frames = _detection_eval_frames_by_video(exp_path, model_label)
+    per_video: Dict[str, Dict] = {}
+    eval_total_frames = 0.0
+    eval_fallback_frames = 0.0
+    all_total_frames = 0.0
+    all_fallback_frames = 0.0
+
+    def _scoped_stats(eval_stats: Optional[Dict], all_stats: Optional[Dict]) -> Optional[Dict]:
+        scoped: Dict[str, float] = {}
+        if isinstance(eval_stats, dict):
+            eval_total = float(eval_stats.get("roi_total_frames", 0.0))
+            eval_fallback = float(eval_stats.get("roi_fallback_frames", 0.0))
+            scoped.update({
+                "roi_total_frames": eval_total,
+                "roi_fallback_frames": eval_fallback,
+                "roi_fallback_rate": float(eval_stats.get("roi_fallback_rate", 0.0)),
+                "roi_eval_total_frames": eval_total,
+                "roi_eval_fallback_frames": eval_fallback,
+                "roi_eval_fallback_rate": float(eval_stats.get("roi_fallback_rate", 0.0)),
+            })
+        if isinstance(all_stats, dict):
+            all_total = float(all_stats.get("roi_total_frames", 0.0))
+            all_fallback = float(all_stats.get("roi_fallback_frames", 0.0))
+            scoped.update({
+                "roi_all_total_frames": all_total,
+                "roi_all_fallback_frames": all_fallback,
+                "roi_all_fallback_rate": float(all_stats.get("roi_fallback_rate", 0.0)),
+            })
+        return scoped or None
+
+    for trace_path in predictions_root.rglob("roi_trace.json"):
+        video_key = _video_key_from_roi_trace_path(trace_path, predictions_root, model_label)
+        if not video_key:
+            continue
+        frame_indices = eval_frames.get(video_key) or eval_frames.get(Path(video_key).name)
+        trace = load_json(trace_path)
+        if not isinstance(trace, dict):
+            continue
+        eval_stats = compute_roi_fallback_stats_from_trace(trace, frame_indices=frame_indices)
+        all_stats = compute_roi_fallback_stats_from_trace(trace)
+        stats = _scoped_stats(eval_stats, all_stats)
+        if not stats:
+            continue
+        per_video[video_key] = stats
+        per_video.setdefault(Path(video_key).name, stats)
+        eval_total_frames += float(stats.get("roi_eval_total_frames", 0.0))
+        eval_fallback_frames += float(stats.get("roi_eval_fallback_frames", 0.0))
+        all_total_frames += float(stats.get("roi_all_total_frames", 0.0))
+        all_fallback_frames += float(stats.get("roi_all_fallback_frames", 0.0))
+
+    if eval_total_frames <= 0.0 and all_total_frames <= 0.0:
+        return None, per_video
+    summary: Dict[str, float] = {}
+    if eval_total_frames > 0.0:
+        eval_rate = float(eval_fallback_frames) / float(eval_total_frames)
+        summary.update({
+            "roi_total_frames": float(eval_total_frames),
+            "roi_fallback_frames": float(eval_fallback_frames),
+            "roi_fallback_rate": eval_rate,
+            "roi_eval_total_frames": float(eval_total_frames),
+            "roi_eval_fallback_frames": float(eval_fallback_frames),
+            "roi_eval_fallback_rate": eval_rate,
+        })
+    if all_total_frames > 0.0:
+        summary.update({
+            "roi_all_total_frames": float(all_total_frames),
+            "roi_all_fallback_frames": float(all_fallback_frames),
+            "roi_all_fallback_rate": float(all_fallback_frames) / float(all_total_frames),
+        })
+    return summary, per_video
+
+
+def _merge_roi_fallback_metrics(metrics: Optional[Dict], fallback_stats: Optional[Dict]) -> Optional[Dict]:
+    if not isinstance(metrics, dict):
+        return metrics
+    merged = dict(metrics)
+
+    roi_keys = (
+        "roi_total_frames",
+        "roi_fallback_frames",
+        "roi_fallback_rate",
+        "roi_eval_total_frames",
+        "roi_eval_fallback_frames",
+        "roi_eval_fallback_rate",
+        "roi_all_total_frames",
+        "roi_all_fallback_frames",
+        "roi_all_fallback_rate",
+    )
+    if isinstance(fallback_stats, dict):
+        for key in roi_keys:
+            if fallback_stats.get(key) is not None:
+                merged[key] = fallback_stats.get(key)
+    elif merged.get("roi_fallback_rate") is not None and merged.get("roi_eval_fallback_rate") is None:
+        for old_key, eval_key in (
+            ("roi_total_frames", "roi_eval_total_frames"),
+            ("roi_fallback_frames", "roi_eval_fallback_frames"),
+            ("roi_fallback_rate", "roi_eval_fallback_rate"),
+        ):
+            if merged.get(old_key) is not None:
+                merged[eval_key] = merged.get(old_key)
+
+    for old_key, eval_key in (
+        ("roi_total_frames", "roi_eval_total_frames"),
+        ("roi_fallback_frames", "roi_eval_fallback_frames"),
+        ("roi_fallback_rate", "roi_eval_fallback_rate"),
+    ):
+        if merged.get(old_key) is None and merged.get(eval_key) is not None:
+            merged[old_key] = merged.get(eval_key)
+        if merged.get(eval_key) is None and merged.get(old_key) is not None:
+            merged[eval_key] = merged.get(old_key)
+    return merged
+
+
 def detection_summary_metrics(exp_path: Path) -> Optional[Dict]:
     summary_path = exp_path / "test" / "detection" / "metrics" / "summary.json"
     if not summary_path.exists():
         return None
     data = load_json(summary_path)
-    return first_value(data) if data else None
+    model_label, summary_metrics = first_item(data) if data else (None, None)
+    if not summary_metrics:
+        return None
+    fallback_summary, _ = _roi_fallback_stats_from_segmentation_traces(exp_path, model_label)
+    merged = _merge_roi_fallback_metrics(summary_metrics, fallback_summary)
+    # Sanitize NaN/Inf early so downstream aggregation is never poisoned.
+    return _sanitize(merged) if merged else None
 
 
 def segmentation_summary_metrics(exp_path: Path) -> Optional[Dict]:
@@ -641,7 +889,9 @@ def segmentation_summary_metrics(exp_path: Path) -> Optional[Dict]:
     if not data:
         return None
     first_model = first_value(data)
-    return first_value(first_model) if first_model else None
+    result = first_value(first_model) if first_model else None
+    # Sanitize NaN/Inf early so downstream aggregation is never poisoned.
+    return _sanitize(result) if result else None
 
 
 def classification_summary_metrics(exp_path: Path) -> Optional[Dict]:
@@ -649,7 +899,35 @@ def classification_summary_metrics(exp_path: Path) -> Optional[Dict]:
     summary_path = exp_path / "classification" / "summary.json"
     if not summary_path.exists():
         return None
-    return load_json(summary_path)
+    return normalize_classification_rates(load_json(summary_path))
+
+
+def normalize_classification_rates(summary: Optional[Dict]) -> Optional[Dict]:
+    """Recompute sensitivity/specificity from the confusion matrix when present.
+
+    Some legacy LOSO fold summaries store ``recall_positive=0`` even when the
+    held-out fold has no positive samples. For display, that should be null
+    rather than a real zero. Specificity is also absent in older summaries, so
+    derive both rates from TP/FP/FN/TN whenever possible.
+    """
+    if not isinstance(summary, dict):
+        return summary
+
+    normalized = dict(summary)
+    try:
+        tp = float(normalized.get("tp"))
+        fp = float(normalized.get("fp"))
+        fn = float(normalized.get("fn"))
+        tn = float(normalized.get("tn"))
+    except (TypeError, ValueError):
+        return normalized
+
+    pos_denom = tp + fn
+    neg_denom = tn + fp
+    normalized["recall_positive"] = (tp / pos_denom) if pos_denom > 0 else None
+    normalized["sensitivity"] = normalized["recall_positive"]
+    normalized["specificity"] = (tn / neg_denom) if neg_denom > 0 else None
+    return normalized
 
 
 def trajectory_filter_summary_metrics(exp_path: Path) -> Optional[Dict]:
@@ -676,6 +954,7 @@ def gather_classification_metrics(exp_path: Path) -> Dict:
     """Collect classification summary, predictions and artefact metadata."""
     cls_dir = exp_path / "classification"
     summary = load_json(cls_dir / "summary.json") if (cls_dir / "summary.json").exists() else None
+    summary = normalize_classification_rates(summary)
     predictions = load_json(cls_dir / "predictions.json") if (cls_dir / "predictions.json").exists() else None
     artefacts = load_json(cls_dir / "artefacts.json") if (cls_dir / "artefacts.json").exists() else None
     feature_importance_data = (
@@ -718,6 +997,11 @@ def _is_loso_run(meta: Dict) -> bool:
     method = str(split.get("method") or "").strip().lower()
     if method == "loso":
         return True
+    if method in {"kfold", "k-fold", "k_fold", "cross_validation", "cv"}:
+        try:
+            return int(split.get("total_folds") or 0) > 1
+        except Exception:
+            return False
     if bool(split.get("loso", False)):
         return True
     # heuristic: if subject exists and total_folds > 1
@@ -729,6 +1013,28 @@ def _is_loso_run(meta: Dict) -> bool:
         if total_folds > 1:
             return True
     return False
+
+
+def _cv_method(meta: Dict) -> Optional[str]:
+    split = (meta.get("dataset") or {}).get("split") or {}
+    method = str(split.get("method") or "").strip().lower()
+    if method == "loso" or bool(split.get("loso", False)):
+        return "loso"
+    if method in {"kfold", "k-fold", "k_fold", "cross_validation", "cv"}:
+        try:
+            if int(split.get("total_folds") or 0) > 1:
+                return "kfold"
+        except Exception:
+            return None
+    if split.get("subject") is not None:
+        try:
+            total_folds = int(split.get("total_folds") or 0)
+        except Exception:
+            total_folds = 0
+        if total_folds > 1:
+            subject = str(split.get("subject") or "").strip().lower()
+            return "kfold" if subject.startswith("kfold") else "loso"
+    return None
 
 
 def _aggregate_id(group_path: str, exp_name: str) -> str:
@@ -751,16 +1057,17 @@ def _std(values: List[float]) -> Optional[float]:
     mu = _mean(values)
     if mu is None:
         return None
-    var = sum((v - mu) ** 2 for v in values) / float(len(values) - 1)
+    var = sum((v - mu) ** 2 for v in values) / float(len(values))
     return var ** 0.5
 
 
 def aggregate_preview_dicts(previews: List[Optional[Dict]]) -> Optional[Dict]:
-    """Aggregate per-fold preview dicts into mean/std across folds.
+    """Aggregate per-fold preview dicts into mean/population-std across folds.
 
     Notes:
     - We only aggregate numeric scalar fields.
     - We skip existing '*_std' inputs and compute std from the corresponding value field.
+    - Std is population standard deviation (divide by n), matching feature extractors.
     - If both 'fps' and 'fps_mean' exist, we prefer '*_mean' variants.
     """
     preview_dicts = [p for p in previews if isinstance(p, dict)]
@@ -778,7 +1085,7 @@ def aggregate_preview_dicts(previews: List[Optional[Dict]]) -> Optional[Dict]:
                 continue
             if f"{key}_mean" in all_keys:
                 continue
-            if isinstance(value, (int, float)):
+            if isinstance(value, (int, float)) and math.isfinite(value):
                 values_by_key.setdefault(key, []).append(float(value))
 
     aggregated: Dict[str, float] = {}
@@ -794,6 +1101,28 @@ def aggregate_preview_dicts(previews: List[Optional[Dict]]) -> Optional[Dict]:
         sigma = _std(values)
         if sigma is not None:
             aggregated[std_key] = sigma
+
+    for prefix in ("roi_eval", "roi_all"):
+        roi_total = 0.0
+        roi_fallback = 0.0
+        for p in preview_dicts:
+            try:
+                total = float(p.get(f"{prefix}_total_frames", 0.0))
+                fallback = float(p.get(f"{prefix}_fallback_frames", 0.0))
+            except Exception:
+                continue
+            if total > 0.0:
+                roi_total += total
+                roi_fallback += max(0.0, fallback)
+        if roi_total > 0.0:
+            aggregated[f"{prefix}_total_frames"] = float(roi_total)
+            aggregated[f"{prefix}_fallback_frames"] = float(roi_fallback)
+            aggregated[f"{prefix}_fallback_rate"] = float(roi_fallback) / float(roi_total)
+
+    if aggregated.get("roi_eval_total_frames") is not None:
+        aggregated["roi_total_frames"] = aggregated["roi_eval_total_frames"]
+        aggregated["roi_fallback_frames"] = aggregated["roi_eval_fallback_frames"]
+        aggregated["roi_fallback_rate"] = aggregated["roi_eval_fallback_rate"]
 
     return aggregated or None
 
@@ -877,6 +1206,7 @@ class ExperimentIndex:
                 group_path = self._group_path(rel)
                 exp_name = experiment_meta.get("name") or exp_path.name
                 is_loso = _is_loso_run(meta)
+                cv_method = _cv_method(meta)
                 split = (meta.get("dataset") or {}).get("split") or {}
                 fold_label = _format_loso_fold(split.get("subject"), fallback=None) if is_loso else None
                 aggregate_rel = _aggregate_id(group_path, str(exp_name)) if is_loso else None
@@ -895,6 +1225,7 @@ class ExperimentIndex:
                     "relative_path": rel,
                     "group_path": group_path,
                     "is_loso": is_loso,
+                    "cv_method": cv_method,
                     "fold": fold_label,
                     "aggregate_id": aggregate_rel,
                     "name": exp_name,
@@ -1001,6 +1332,7 @@ class ExperimentIndex:
                     "has_segmentation": raw_entry.get("has_segmentation"),
                     "has_classification": raw_entry.get("has_classification"),
                     "preview": raw_entry.get("preview", {}),
+                    "cv_method": raw_entry.get("cv_method"),
                 })
 
             if not fold_public:
@@ -1011,6 +1343,7 @@ class ExperimentIndex:
             newest_raw = self.entries.get(fold_public[0]["id"])
             if not newest_raw:
                 continue
+            aggregate_cv_method = newest_raw.get("cv_method") or "loso"
 
             det_previews = [f.get("preview", {}).get("detection") for f in fold_public]
             seg_previews = [f.get("preview", {}).get("segmentation") for f in fold_public]
@@ -1020,53 +1353,59 @@ class ExperimentIndex:
                 "segmentation": aggregate_preview_dicts(seg_previews),
                 "classification": aggregate_preview_dicts(cls_previews),
             }
-            # Override classification roc_auc / brier decomposition with correctly pooled values
-            # (individual-fold AUC is often null for LOSO with 1 test subject).
-            try:
-                _fold_list = [{"exp_id": f.get("id")} for f in fold_public]
-                _, _pool_preds = _build_loso_combined(_fold_list, self.entries)
-                if _pool_preds:
-                    _yt = [p.get("label_true") for p in _pool_preds
-                           if p.get("label_true") is not None and p.get("prob_positive") is not None]
-                    _yp = [p.get("prob_positive") for p in _pool_preds
-                           if p.get("label_true") is not None and p.get("prob_positive") is not None]
-                    if len(_yt) == len(_yp) and len(_yt) > 0:
-                        _yt_bin = [1.0 if int(y) == 1 else 0.0 for y in _yt]
-                        _yp_clip = [max(0.0, min(1.0, float(p))) for p in _yp]
-                        _pooled_brier = float(sum((p - o) ** 2 for p, o in zip(_yp_clip, _yt_bin)) / float(len(_yt_bin)))
-                        _n = len(_yt_bin)
-                        _o_bar = sum(_yt_bin) / float(_n)
-                        _n_bins = 10
-                        _groups: List[List[int]] = [[] for _ in range(_n_bins)]
-                        for _idx, _p in enumerate(_yp_clip):
-                            _bin_idx = min(int(_p * _n_bins), _n_bins - 1)
-                            _groups[_bin_idx].append(_idx)
-                        _rel = 0.0
-                        _res = 0.0
-                        for _indices in _groups:
-                            if not _indices:
-                                continue
-                            _nk = float(len(_indices))
-                            _fk = sum(_yp_clip[i] for i in _indices) / _nk
-                            _ok = sum(_yt_bin[i] for i in _indices) / _nk
-                            _wk = _nk / float(_n)
-                            _rel += _wk * (_fk - _ok) ** 2
-                            _res += _wk * (_ok - _o_bar) ** 2
-                        _unc = float(_o_bar * (1.0 - _o_bar))
+            # LOSO should be reported from pooled held-out predictions because each
+            # fold often has only one test subject. K-fold should stay fold-wise
+            # mean +/- std, so do not overwrite it with pooled probabilities.
+            if aggregate_cv_method == "loso":
+                try:
+                    _fold_list = [{"exp_id": f.get("id")} for f in fold_public]
+                    _combined_summary, _pool_preds = _build_loso_combined(_fold_list, self.entries)
+                    if _combined_summary:
                         if aggregate_preview["classification"] is None:
                             aggregate_preview["classification"] = {}
-                        aggregate_preview["classification"]["brier_score"] = _pooled_brier
-                        aggregate_preview["classification"]["reliability"] = float(_rel)
-                        aggregate_preview["classification"]["resolution"] = float(_res)
-                        aggregate_preview["classification"]["uncertainty"] = _unc
-                    if len(set(_yt)) >= 2:
-                        from sklearn.metrics import roc_auc_score as _roc_fn  # noqa: PLC0415
-                        _pooled_auc = float(_roc_fn(_yt, _yp))
-                        if aggregate_preview["classification"] is None:
-                            aggregate_preview["classification"] = {}
-                        aggregate_preview["classification"]["roc_auc"] = _pooled_auc
-            except Exception:
-                pass
+                        aggregate_preview["classification"].update(_combined_summary)
+                    if _pool_preds:
+                        _yt = [p.get("label_true") for p in _pool_preds
+                               if p.get("label_true") is not None and p.get("prob_positive") is not None]
+                        _yp = [p.get("prob_positive") for p in _pool_preds
+                               if p.get("label_true") is not None and p.get("prob_positive") is not None]
+                        if len(_yt) == len(_yp) and len(_yt) > 0:
+                            _yt_bin = [1.0 if int(y) == 1 else 0.0 for y in _yt]
+                            _yp_clip = [max(0.0, min(1.0, float(p))) for p in _yp]
+                            _pooled_brier = float(sum((p - o) ** 2 for p, o in zip(_yp_clip, _yt_bin)) / float(len(_yt_bin)))
+                            _n = len(_yt_bin)
+                            _o_bar = sum(_yt_bin) / float(_n)
+                            _n_bins = 10
+                            _groups: List[List[int]] = [[] for _ in range(_n_bins)]
+                            for _idx, _p in enumerate(_yp_clip):
+                                _bin_idx = min(int(_p * _n_bins), _n_bins - 1)
+                                _groups[_bin_idx].append(_idx)
+                            _rel = 0.0
+                            _res = 0.0
+                            for _indices in _groups:
+                                if not _indices:
+                                    continue
+                                _nk = float(len(_indices))
+                                _fk = sum(_yp_clip[i] for i in _indices) / _nk
+                                _ok = sum(_yt_bin[i] for i in _indices) / _nk
+                                _wk = _nk / float(_n)
+                                _rel += _wk * (_fk - _ok) ** 2
+                                _res += _wk * (_ok - _o_bar) ** 2
+                            _unc = float(_o_bar * (1.0 - _o_bar))
+                            if aggregate_preview["classification"] is None:
+                                aggregate_preview["classification"] = {}
+                            aggregate_preview["classification"]["brier_score"] = _pooled_brier
+                            aggregate_preview["classification"]["reliability"] = float(_rel)
+                            aggregate_preview["classification"]["resolution"] = float(_res)
+                            aggregate_preview["classification"]["uncertainty"] = _unc
+                        if len(set(_yt)) >= 2:
+                            from sklearn.metrics import roc_auc_score as _roc_fn  # noqa: PLC0415
+                            _pooled_auc = float(_roc_fn(_yt, _yp))
+                            if aggregate_preview["classification"] is None:
+                                aggregate_preview["classification"] = {}
+                            aggregate_preview["classification"]["roc_auc"] = _pooled_auc
+                except Exception:
+                    pass
             created_at = fold_public[0].get("created_at")
             group_path = ""
             try:
@@ -1093,6 +1432,7 @@ class ExperimentIndex:
                 "has_segmentation_visuals": any(self.entries.get(f.get("id"), {}).get("has_segmentation_visuals") for f in fold_public),
                 "preview": aggregate_preview,
                 "is_loso": True,
+                "cv_method": aggregate_cv_method,
                 "fold_count": len(fold_public),
             })
 
@@ -1132,7 +1472,9 @@ def gather_detection_metrics(exp_path: Path) -> Dict:
     summary_path = exp_path / "test" / "detection" / "metrics" / "summary.json"
     per_video_root = summary_path.parent
     summary = load_json(summary_path)
-    summary_metrics = first_value(summary) if summary else None
+    model_label, summary_metrics = first_item(summary) if summary else (None, None)
+    fallback_summary, fallback_by_video = _roi_fallback_stats_from_segmentation_traces(exp_path, model_label)
+    summary_metrics = _merge_roi_fallback_metrics(summary_metrics, fallback_summary)
 
     per_video: List[Dict] = []
     if per_video_root.exists():
@@ -1145,6 +1487,10 @@ def gather_detection_metrics(exp_path: Path) -> Dict:
                 data = load_json(summary_file)
                 metrics = first_value(data) if data else None
                 if metrics:
+                    metrics = _merge_roi_fallback_metrics(
+                        metrics,
+                        fallback_by_video.get(item.name),
+                    )
                     per_video.append({
                         "video": item.name,
                         "metrics": metrics,
@@ -1160,8 +1506,13 @@ def gather_detection_metrics(exp_path: Path) -> Dict:
                     data = load_json(sub_summary_file)
                     metrics = first_value(data) if data else None
                     if metrics:
+                        video_key = f"{item.name}/{subitem.name}"
+                        metrics = _merge_roi_fallback_metrics(
+                            metrics,
+                            fallback_by_video.get(video_key) or fallback_by_video.get(subitem.name),
+                        )
                         per_video.append({
-                            "video": f"{item.name}/{subitem.name}",
+                            "video": video_key,
                             "metrics": metrics,
                         })
     return {
@@ -1309,6 +1660,10 @@ def list_images(
         for file_path in pattern_root.rglob(pattern):
             if file_path.is_file():
                 collected.add(file_path)
+                if limit is not None and len(collected) >= limit:
+                    break
+        if limit is not None and len(collected) >= limit:
+            break
     files = sorted(collected)
     if limit is not None:
         files = files[:limit]
@@ -1408,11 +1763,27 @@ def create_app(results_root: Path) -> FastAPI:
             aggregate_classification = aggregate_preview_dicts(cls_fold_previews)
             aggregate_trajectory_filter = aggregate_preview_dicts(tf_fold_previews)
             aggregate_filtered_detection = aggregate_preview_dicts(fdet_fold_previews)
+            aggregate_cv_method = (newest_entry or {}).get("cv_method") or "loso"
 
-            # Combined (summed) classification stats across all LOSO folds
-            combined_cls_summary, combined_predictions = _build_loso_combined(
-                folds, index.entries
-            )
+            combined_cls_summary: Optional[Dict] = None
+            combined_predictions: List[Dict] = []
+            if aggregate_cv_method == "loso":
+                # LOSO aggregate is reported from pooled held-out predictions.
+                combined_cls_summary, combined_predictions = _build_loso_combined(
+                    folds, index.entries
+                )
+            else:
+                # K-fold aggregate is reported as fold mean +/- std; keep
+                # predictions only for tables/charts, not for summary override.
+                for fold in folds:
+                    raw_id = fold.get("exp_id")
+                    raw_entry = index.entries.get(raw_id) if raw_id else None
+                    if not raw_entry:
+                        continue
+                    exp_path = Path(raw_entry["path"])
+                    preds = load_json(exp_path / "classification" / "predictions.json") or []
+                    if isinstance(preds, list):
+                        combined_predictions.extend(preds)
             loso_voting = (
                 _compute_voting_analysis(combined_predictions)
                 if combined_predictions

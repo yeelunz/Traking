@@ -1,0 +1,181 @@
+queue:
+  - label: "00_defs"
+    config:
+      seed: 42
+
+      dataset: &dataset_jp_all_5fold
+        root: "C:\\Users\\User\\Desktop\\code\\Traking\\dataset\\jp_all_20260522"
+        split:
+          method: kfold
+          loso: false
+          ratios: [0.8, 0.2]
+          k_fold: 5
+
+      experiments: []
+
+      evaluation: &evaluation_det_seg
+        evaluator: BasicEvaluator
+        restrict_to_gt_frames: true
+        visualize:
+          enabled: true
+          samples: 12
+          strategy: even_spread
+          include_detection: true
+          include_segmentation: true
+          ensure_first_last: true
+
+      output: &output_det_seg
+        results_root: "results/jp_all_seg_yolo26l_5fold_runthis_Seg"
+
+      detector_yolo26l: &detector_yolo26l
+        weights: models/detection/yolo26l.pt
+        conf: 0.25
+        iou: 0.5
+        imgsz: 640
+        device: cuda
+        classes: null
+        max_det: 100
+        fallback_last_prediction: true
+        train_enabled: true
+        epochs: 30
+        batch: 8
+        lr0: 0.01
+        patience: 50
+        workers: 2
+        include_empty_frames: false
+        force_cpu_if_no_cuda: true
+
+      pipeline_clahe_yolo26l: &pipeline_clahe_yolo26l
+        - type: preproc
+          name: CLAHE
+          params: {}
+        - type: model
+          name: YOLOv11
+          params: *detector_yolo26l
+
+      segmentation_common: &segmentation_common
+        padding_min: 0.1
+        padding_max: 0.15
+        padding_inference: 0.15
+        jitter: 0.02
+        redundancy: 1
+        target_size: [256, 256]
+        epochs: 15
+        batch_size: 8
+        num_workers: 0
+        lr: 0.0005
+        weight_decay: 1.0e-5
+        dice_weight: 1.0
+        bce_weight: 1.0
+        threshold: 0.5
+        val_ratio: 0.1
+        seed: 1337
+        device: auto
+        train: true
+        inference_checkpoint: null
+
+      segmentation_unetpp: &seg_unetpp
+        <<: *segmentation_common
+        model:
+          name: unetpp
+          params:
+            encoder_name: resnet34
+            encoder_weights: imagenet
+            in_channels: 3
+            classes: 1
+
+      segmentation_nnunet: &seg_nnunet
+        <<: *segmentation_common
+        model:
+          name: nnunet
+          params:
+            in_channels: 3
+            classes: 1
+            dimension: 2
+            n_stages: 5
+            base_features: 32
+            max_features: 320
+            deep_supervision: false
+            return_highres_only: true
+
+      segmentation_deeplabv3plus: &seg_deeplabv3plus
+        <<: *segmentation_common
+        model:
+          name: deeplabv3+
+          params:
+            encoder_name: resnet34
+            encoder_weights: imagenet
+            in_channels: 3
+            classes: 1
+
+      segmentation_mednext: &seg_mednext
+        <<: *segmentation_common
+        batch_size: 2
+        epochs: 30
+        model:
+          name: mednext
+          params:
+            in_channels: 3
+            classes: 1
+            model_id: "B"
+            kernel_size: 3
+            deep_supervision: false
+            dim: "2d"
+
+      classification_disabled: &classification_disabled
+        enabled: false
+
+      label_file: &label_file
+        "C:\\Users\\User\\Desktop\\code\\Traking\\dataset\\jp_all_20260522\\ann.txt"
+
+  - label: "01_unetpp_yolo26l"
+    config:
+      seed: 42
+      dataset: *dataset_jp_all_5fold
+      evaluation: *evaluation_det_seg
+      output: *output_det_seg
+      experiments:
+        - name: "seg_unetpp_yolo26l_clahe_5fold"
+          preproc_scheme: "A"
+          pipeline: *pipeline_clahe_yolo26l
+          segmentation: *seg_unetpp
+          classification: *classification_disabled
+
+  - label: "02_nnunet_yolo26l"
+    config:
+      seed: 42
+      dataset: *dataset_jp_all_5fold
+      evaluation: *evaluation_det_seg
+      output: *output_det_seg
+      experiments:
+        - name: "seg_nnunet_yolo26l_clahe_5fold"
+          preproc_scheme: "A"
+          pipeline: *pipeline_clahe_yolo26l
+          segmentation: *seg_nnunet
+          classification: *classification_disabled
+
+  - label: "03_deeplabv3plus_yolo26l"
+    config:
+      seed: 42
+      dataset: *dataset_jp_all_5fold
+      evaluation: *evaluation_det_seg
+      output: *output_det_seg
+      experiments:
+        - name: "seg_deeplabv3plus_yolo26l_clahe_5fold"
+          preproc_scheme: "A"
+          pipeline: *pipeline_clahe_yolo26l
+          segmentation: *seg_deeplabv3plus
+          classification: *classification_disabled
+
+  - label: "04_mednext_yolo26l"
+    config:
+      seed: 42
+      dataset: *dataset_jp_all_5fold
+      evaluation: *evaluation_det_seg
+      output: *output_det_seg
+      experiments:
+        - name: "seg_mednext_yolo26l_clahe_5fold"
+          preproc_scheme: "A"
+          pipeline: *pipeline_clahe_yolo26l
+          segmentation: *seg_mednext
+          classification: *classification_disabled

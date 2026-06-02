@@ -1,6 +1,6 @@
 """Extended classifiers for CTS subject-level classification.
 
-提供以下新分類器（配合 classifiers.py 中已有的 RF / LightGBM / SVM）：
+提供以下新分類器（配合 classifiers.py 中已有的 RF / SVM）：
 
 表格式（需 tab_v2 特徵）：
   - ``xgboost``   : XGBoost gradient-boosted trees

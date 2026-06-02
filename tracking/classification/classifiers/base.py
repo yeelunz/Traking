@@ -20,16 +20,6 @@ except Exception as exc:  # noqa: BLE001
 else:
     _SKLEARN_IMPORT_ERROR = None
 
-try:  # pragma: no cover - optional dependency guard
-    from lightgbm import LGBMClassifier  # type: ignore[import-not-found]
-except Exception as exc:  # noqa: BLE001
-    raise ImportError(
-        "Failed to import lightgbm for tracking.classification.classifiers.base. "
-        "Install lightgbm."
-    ) from exc
-else:
-    _LIGHTGBM_IMPORT_ERROR = None
-
 from ...core.registry import register_classifier
 from ..interfaces import SubjectClassifier
 
@@ -464,65 +454,6 @@ class SVMSubjectClassifier(_PickleSubjectClassifier):
     def predict_proba(self, X):  # noqa: ANN001
         if not self._probability or not hasattr(self._model, "predict_proba"):
             raise RuntimeError("Classifier does not support predict_proba(); set probability=True.")
-        X = np.asarray(X, dtype=np.float32)
-        X = self._transform_reduce(X)
-        return self._model.predict_proba(X)
-
-
-@register_classifier("lightgbm")
-class LightGBMSubjectClassifier(_PickleSubjectClassifier):
-    """Gradient boosted trees via LightGBM."""
-
-    name = "LightGBMClassifier"
-
-    def __init__(self, params: Optional[Dict[str, Any]] = None):
-        _require_estimator(
-            "LightGBMSubjectClassifier",
-            LGBMClassifier,
-            _LIGHTGBM_IMPORT_ERROR,
-            "lightgbm",
-        )
-        cfg = params or {}
-        kwargs: Dict[str, Any] = {
-            "n_estimators": int(cfg.get("n_estimators", 200)),
-            "learning_rate": float(cfg.get("learning_rate", 0.1)),
-            "num_leaves": int(cfg.get("num_leaves", 31)),
-            "max_depth": int(cfg.get("max_depth", -1)),
-            "subsample": float(cfg.get("subsample", 1.0)),
-            "colsample_bytree": float(cfg.get("colsample_bytree", 1.0)),
-            "reg_lambda": float(cfg.get("reg_lambda", 0.0)),
-            "reg_alpha": float(cfg.get("reg_alpha", 0.0)),
-            "class_weight": cfg.get("class_weight", "balanced"),
-            "n_jobs": int(cfg.get("n_jobs", -1)),
-            "objective": cfg.get("objective", "binary"),
-        }
-        random_state = cfg.get("random_state")
-        if random_state is not None:
-            kwargs["random_state"] = int(random_state)
-        self._model = LGBMClassifier(**kwargs)
-        self.classes_: Optional[np.ndarray] = None
-        self._init_dim_reduction(cfg)
-
-    def fit(self, X, y) -> Dict[str, Any]:  # noqa: ANN001
-        X = np.asarray(X, dtype=np.float32)
-        y = np.asarray(y, dtype=np.int64)
-        if X.size == 0:
-            raise ValueError("No training data provided for classifier.")
-        n_input_features = int(X.shape[1]) if X.ndim == 2 else 0
-        X = self._fit_reduce(X, y)
-        self._model.fit(X, y)
-        self.classes_ = getattr(self._model, "classes_", None)
-        return self._build_feature_importance_summary(
-            getattr(self._model, "feature_importances_", np.array([])),
-            n_input_features,
-        )
-
-    def predict(self, X):  # noqa: ANN001
-        X = np.asarray(X, dtype=np.float32)
-        X = self._transform_reduce(X)
-        return self._model.predict(X)
-
-    def predict_proba(self, X):  # noqa: ANN001
         X = np.asarray(X, dtype=np.float32)
         X = self._transform_reduce(X)
         return self._model.predict_proba(X)

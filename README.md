@@ -68,7 +68,6 @@ python ui.py
 |------|------|
 | `segment-anything` | MedSAM 分割模型 |
 | `xgboost` | XGBoost 分類器 |
-| `lightgbm` | LightGBM 分類器 |
 | `ocsort` | OC-SORT 追蹤器 |
 | `tensorboard`, `tensorboardX`, `easydict`, `lmdb`, `einops` | MixFormerV2 依賴 |
 | `scikit-image` | auto_mask 中的 MGAC 演算法 |
@@ -620,7 +619,6 @@ feature_extractor:
 | 隨機森林 | `random_forest` | `n_estimators`, `max_depth`, `class_weight`, `random_state` |
 | 決策樹 | `decision_tree` | `max_depth`, `min_samples_split`, `min_samples_leaf` |
 | SVM | `svm` | `C`, `kernel`, `gamma`, `probability` |
-| LightGBM | `lightgbm` | `num_leaves`, `learning_rate`, `n_estimators`, `objective` |
 | XGBoost | `xgboost` | `n_estimators`, `max_depth`, `learning_rate`, `scale_pos_weight` |
 
 ### 分類輸出

@@ -12,7 +12,7 @@ reduction strategies:
 | MultiRocket         | ``autoencoder``            | Conv1d autoencoder pre-trained on |
 |                     |                            | TSC data; encoder output is used. |
 +---------------------+----------------------------+-----------------------------------+
-| Tabular (RF, LGBM…) | ``umap`` / ``lda`` / ``pls`` | UMAP / sklearn LDA / PLS fitted |
+| Tabular (RF, XGBoost…) | ``umap`` / ``lda`` / ``pls`` | UMAP / sklearn LDA / PLS fitted |
 |                     |                            | training features.                |
 +---------------------+----------------------------+-----------------------------------+
 

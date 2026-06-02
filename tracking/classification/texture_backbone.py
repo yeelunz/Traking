@@ -75,6 +75,20 @@ def _extract_projection_state_dict(payload: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _extract_head_state_dict(payload: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(payload, dict):
+        for key in (
+            "head_state_dict",
+            "classifier_state_dict",
+            "classification_head_state_dict",
+            "head",
+        ):
+            value = payload.get(key)
+            if isinstance(value, dict):
+                return value
+    return None
+
+
 def _strip_prefixes(state: Dict[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for k, v in state.items():
@@ -176,6 +190,8 @@ class TextureBackboneWrapper(_ModuleBase):
             nn.LayerNorm(self.texture_dim),
             nn.GELU(),
         )
+        self.head = None
+        self.num_classes = 2
 
         self.register_buffer("img_mean", torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(1, 3, 1, 1))
         self.register_buffer("img_std", torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(1, 3, 1, 1))
@@ -187,6 +203,38 @@ class TextureBackboneWrapper(_ModuleBase):
 
         self._apply_mode()
 
+    def _build_head_from_state(self, state: Dict[str, Any], payload: Dict[str, Any]) -> Optional["nn.Module"]:
+        if not isinstance(state, dict) or not state:
+            return None
+        clean = _strip_prefixes(state)
+        num_classes = int(payload.get("num_classes", 2) or 2)
+        self.num_classes = num_classes
+
+        if "weight" in clean:
+            weight = clean.get("weight")
+            if not hasattr(weight, "shape") or len(weight.shape) != 2:
+                return None
+            head = nn.Linear(int(weight.shape[1]), num_classes)
+            head.load_state_dict(clean, strict=False)
+            return head
+
+        if "0.weight" in clean and "3.weight" in clean:
+            w0 = clean.get("0.weight")
+            if not hasattr(w0, "shape") or len(w0.shape) != 2:
+                return None
+            hidden_dim = int(w0.shape[0])
+            in_dim = int(w0.shape[1])
+            dropout = float(payload.get("dropout", 0.2) or 0.2)
+            head = nn.Sequential(
+                nn.Linear(in_dim, hidden_dim),
+                nn.GELU(),
+                nn.Dropout(dropout),
+                nn.Linear(hidden_dim, num_classes),
+            )
+            head.load_state_dict(clean, strict=False)
+            return head
+        return None
+
     def _apply_mode(self) -> None:
         trainable = self.texture_mode == "learnable"
         self.backbone.requires_grad_(trainable)
@@ -194,6 +242,8 @@ class TextureBackboneWrapper(_ModuleBase):
             self.backbone.train()
         else:
             self.backbone.eval()
+        if self.head is not None:
+            self.head.eval()
 
     def _load_pretrain_ckpt(self, ckpt_path: str) -> None:
         if not os.path.exists(ckpt_path):
@@ -251,6 +301,18 @@ class TextureBackboneWrapper(_ModuleBase):
                 "texture pretrain ckpt has no projection_state_dict; projection will use fresh init."
             )
 
+        head_state = _extract_head_state_dict(payload)
+        if isinstance(head_state, dict) and head_state:
+            try:
+                head = self._build_head_from_state(head_state, payload if isinstance(payload, dict) else {})
+                if head is not None:
+                    self.head = head
+                    self.head.eval()
+                else:
+                    logger.warning("texture pretrain ckpt head_state_dict could not be interpreted.")
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("texture pretrain head could not be loaded: %s", exc)
+
     def _forward_backbone(self, x_norm: "torch.Tensor") -> "torch.Tensor":
         if self.texture_mode == "learnable":
             return self.backbone(x_norm)
@@ -261,3 +323,15 @@ class TextureBackboneWrapper(_ModuleBase):
         x_norm = (x_image - self.img_mean) / (self.img_std + 1e-8)
         feat = self._forward_backbone(x_norm)
         return self.proj(feat)
+
+    def positive_probabilities(self, x_image: "torch.Tensor") -> Optional["torch.Tensor"]:
+        """Return soft P(class=1) from the texture pretrain head when available."""
+        if self.head is None:
+            return None
+        x_norm = (x_image - self.img_mean) / (self.img_std + 1e-8)
+        feat = self._forward_backbone(x_norm)
+        emb = self.proj(feat)
+        logits = self.head(emb)
+        if logits.ndim != 2 or logits.shape[1] < 2:
+            return None
+        return torch.softmax(logits, dim=1)[:, 1]

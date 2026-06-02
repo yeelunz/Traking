@@ -5,7 +5,7 @@ extracted from segmentation-masked ROIs:
 
 1. ``motion_texture_static``
    Motion (31 D) + CTS-Static (35 D) + ResNet Texture PCA (66 D) = **132 D**.
-   Suited for tabular classifiers (RF / XGBoost / LightGBM / TabPFN v2).
+    Suited for tabular classifiers (RF / XGBoost / TabPFN v2).
 
 2. ``time_series``
    Per-frame multivariate time series — **18 channels × 128 steps = 2 304 D**.

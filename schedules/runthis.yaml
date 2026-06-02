@@ -83,7 +83,7 @@
 
       detector: &detector_yolo26l
         weights: models/detection/yolo26l.pt
-        conf: 0.05
+        conf: 0.25
         iou: 0.5
         imgsz: 640
         device: cuda

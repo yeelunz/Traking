@@ -2,14 +2,19 @@ from __future__ import annotations
 
 from tracking.preproc import clahe  # noqa: F401
 from tracking.classification.engine import (
+    _VIDEO_FEATURE_CACHE,
     _build_texture_pretrain_auto_root,
     _build_runtime_preprocs,
     _ensure_texture_pretrain_ckpt,
+    _feature_extraction_cache_identity,
+    _infer_texture_embedding_dim,
+    _prepare_entity_features,
     _inject_texture_roi_pad_ratio_default,
     _inject_runtime_preprocessing_into_feature_cfg,
     _exclude_loso_subjects,
     _subject_from_video_path,
 )
+from tracking.core.interfaces import FramePrediction
 from tracking.classification.feature_extractors.v3pro import _build_runtime_preprocs_from_cfg
 from tracking.core.registry import FEATURE_EXTRACTOR_REGISTRY
 import tracking.classification.feature_extractors_ext  # noqa: F401
@@ -135,7 +140,7 @@ def test_runtime_preproc_injected_into_tab_v5_lite_texture_extractor():
     assert len(ext._runtime_roi_preprocs) == 1
 
 
-def test_texture_pretrain_auto_root_is_shared_across_feature_families(tmp_path):
+def test_texture_pretrain_auto_root_is_stable_for_same_texture_head(tmp_path):
     train_videos = {
         str(tmp_path / "dataset" / "001" / "Grasp.avi"): [],
         str(tmp_path / "dataset" / "002" / "Rest.avi"): [],
@@ -149,7 +154,9 @@ def test_texture_pretrain_auto_root_is_shared_across_feature_families(tmp_path):
         cache_dir=tmp_path / "cache",
         dataset_root=str(tmp_path / "dataset"),
         train_videos=train_videos,
+        feature_name="tab_v8",
         backbone="convnext_tiny",
+        embedding_dim=8,
         input_size=96,
         max_frames_per_video=16,
         val_ratio=0.2,
@@ -161,7 +168,9 @@ def test_texture_pretrain_auto_root_is_shared_across_feature_families(tmp_path):
         cache_dir=tmp_path / "cache",
         dataset_root=str(tmp_path / "dataset"),
         train_videos=train_videos,
+        feature_name="tab_v8",
         backbone="convnext_tiny",
+        embedding_dim=8,
         input_size=96,
         max_frames_per_video=16,
         val_ratio=0.2,
@@ -172,6 +181,23 @@ def test_texture_pretrain_auto_root_is_shared_across_feature_families(tmp_path):
 
     assert root_a == root_b
 
+    root_c = _build_texture_pretrain_auto_root(
+        cache_dir=tmp_path / "cache",
+        dataset_root=str(tmp_path / "dataset"),
+        train_videos=train_videos,
+        feature_name="tab_x",
+        backbone="convnext_tiny",
+        embedding_dim=3,
+        input_size=96,
+        max_frames_per_video=16,
+        val_ratio=0.2,
+        roi_pad_ratio=0.15,
+        seed=42,
+        runtime_preprocessing=runtime_cfg,
+    )
+
+    assert root_a != root_c
+
 
 def test_texture_pretrain_auto_root_changes_when_runtime_preproc_changes(tmp_path):
     train_videos = {
@@ -181,7 +207,9 @@ def test_texture_pretrain_auto_root_changes_when_runtime_preproc_changes(tmp_pat
         cache_dir=tmp_path / "cache",
         dataset_root=str(tmp_path / "dataset"),
         train_videos=train_videos,
+        feature_name="tab_v8",
         backbone="convnext_tiny",
+        embedding_dim=8,
         input_size=96,
         max_frames_per_video=16,
         val_ratio=0.2,
@@ -193,7 +221,9 @@ def test_texture_pretrain_auto_root_changes_when_runtime_preproc_changes(tmp_pat
         cache_dir=tmp_path / "cache",
         dataset_root=str(tmp_path / "dataset"),
         train_videos=train_videos,
+        feature_name="tab_v8",
         backbone="convnext_tiny",
+        embedding_dim=8,
         input_size=96,
         max_frames_per_video=16,
         val_ratio=0.2,
@@ -206,6 +236,12 @@ def test_texture_pretrain_auto_root_changes_when_runtime_preproc_changes(tmp_pat
     )
 
     assert root_a != root_b
+
+
+def test_texture_pretrain_embedding_dim_does_not_override_tabx_fixed_texture_dim():
+    assert _infer_texture_embedding_dim("tab_x", {}, {"embedding_dim": 3}) == 5
+    assert _infer_texture_embedding_dim("tab_v8", {}, {"embedding_dim": 3}) == 8
+    assert _infer_texture_embedding_dim("tsc_v5", {}, {"embedding_dim": 8}) == 3
 
 
 def test_texture_pretrain_uses_feature_roi_pad_ratio_first(tmp_path, monkeypatch):
@@ -308,3 +344,185 @@ def test_exclude_loso_subjects_removes_blocked_subjects():
     assert kept == ["001/A", "003/C"]
     assert removed == 1
     assert overlap == []
+
+
+def test_prepare_entity_features_reuses_in_memory_raw_video_cache(tmp_path):
+    _VIDEO_FEATURE_CACHE.clear()
+
+    class DummyExtractor:
+        def __init__(self):
+            self.calls = 0
+
+        def extract_video(self, samples, video_path=None):
+            self.calls += 1
+            return {"n": float(len(samples)), "call": float(self.calls)}
+
+        def aggregate_subject(self, video_features):
+            return dict(video_features[0])
+
+        def feature_order(self, level="video"):
+            return ["n", "call"]
+
+    video = tmp_path / "control101_left_68yo_female.avi"
+    video.write_bytes(b"fake video")
+    samples = [FramePrediction(0, (1.0, 2.0, 3.0, 4.0), confidence=0.9)]
+    videos = {str(video): samples}
+    logs = []
+
+    first = DummyExtractor()
+    train_features, _, _ = _prepare_entity_features(
+        first,
+        videos,
+        "video",
+        logs.append,
+        dataset_root=str(tmp_path),
+        feature_cache_identity="same-experiment-feature-config",
+    )
+
+    second = DummyExtractor()
+    cached_features, _, _ = _prepare_entity_features(
+        second,
+        videos,
+        "video",
+        logs.append,
+        dataset_root=str(tmp_path),
+        feature_cache_identity="same-experiment-feature-config",
+    )
+
+    assert first.calls == 1
+    assert second.calls == 0
+    assert cached_features == train_features
+    assert any("reused cached raw features" in msg for msg in logs)
+
+
+def test_tabx_ablation_reuses_superset_raw_video_cache(tmp_path):
+    _VIDEO_FEATURE_CACHE.clear()
+
+    class FullTabXLike:
+        _static_keys = ["csa_mean"]
+        _texture_keys = ["cnn_features_00"]
+        _motion_keys = ["displacement_x_mean"]
+
+        def __init__(self):
+            self.calls = 0
+
+        def extract_video(self, samples, video_path=None):
+            self.calls += 1
+            return {
+                "csa_mean": 1.0,
+                "cnn_features_00": 2.0,
+                "displacement_x_mean": 3.0,
+            }
+
+        def finalize_batch(self, features, fit=True):
+            return features
+
+        def aggregate_subject(self, video_features):
+            return dict(video_features[0])
+
+        def feature_order(self, level="video"):
+            return ["csa_mean", "cnn_features_00", "displacement_x_mean"]
+
+    class GDTabXLike:
+        _static_keys = ["csa_mean"]
+        _texture_keys = ["cnn_features_00"]
+        _motion_keys = []
+
+        def __init__(self):
+            self.calls = 0
+
+        def extract_video(self, samples, video_path=None):
+            self.calls += 1
+            return {"csa_mean": 10.0, "cnn_features_00": 20.0}
+
+        def finalize_batch(self, features, fit=True):
+            return features
+
+        def aggregate_subject(self, video_features):
+            return dict(video_features[0])
+
+        def feature_order(self, level="video"):
+            return ["csa_mean", "cnn_features_00"]
+
+    video = tmp_path / "F001_70y.avi"
+    video.write_bytes(b"fake video")
+    samples = [FramePrediction(0, (1.0, 2.0, 3.0, 4.0), confidence=0.9)]
+    videos = {str(video): samples}
+    logs = []
+
+    full_identity = _feature_extraction_cache_identity({"name": "tab_x", "params": {"texture_mode": "freeze"}})
+    gd_identity = _feature_extraction_cache_identity({"name": "tab_x_gd", "params": {"texture_mode": "freeze"}})
+    assert full_identity == gd_identity
+
+    full = FullTabXLike()
+    _prepare_entity_features(
+        full,
+        videos,
+        "video",
+        logs.append,
+        dataset_root=str(tmp_path),
+        feature_cache_identity=full_identity,
+    )
+
+    gd = GDTabXLike()
+    gd_features, _, _ = _prepare_entity_features(
+        gd,
+        videos,
+        "video",
+        logs.append,
+        dataset_root=str(tmp_path),
+        feature_cache_identity=gd_identity,
+    )
+
+    assert full.calls == 1
+    assert gd.calls == 0
+    assert list(gd_features.values())[0]["cnn_features_00"] == 2.0
+    assert any("reused cached raw features" in msg for msg in logs)
+
+
+def test_tabx_superset_does_not_reuse_incomplete_ablation_cache(tmp_path):
+    _VIDEO_FEATURE_CACHE.clear()
+
+    class GDTabXLike:
+        _static_keys = ["csa_mean"]
+        _texture_keys = ["cnn_features_00"]
+        _motion_keys = []
+
+        def extract_video(self, samples, video_path=None):
+            return {"csa_mean": 1.0, "cnn_features_00": 2.0}
+
+        def feature_order(self, level="video"):
+            return ["csa_mean", "cnn_features_00"]
+
+    class FullTabXLike:
+        _static_keys = ["csa_mean"]
+        _texture_keys = ["cnn_features_00"]
+        _motion_keys = ["displacement_x_mean"]
+
+        def __init__(self):
+            self.calls = 0
+
+        def extract_video(self, samples, video_path=None):
+            self.calls += 1
+            return {
+                "csa_mean": 1.0,
+                "cnn_features_00": 2.0,
+                "displacement_x_mean": 3.0,
+            }
+
+        def feature_order(self, level="video"):
+            return ["csa_mean", "cnn_features_00", "displacement_x_mean"]
+
+    video = tmp_path / "F001_70y.avi"
+    video.write_bytes(b"fake video")
+    samples = [FramePrediction(0, (1.0, 2.0, 3.0, 4.0), confidence=0.9)]
+    videos = {str(video): samples}
+    logs = []
+    identity = _feature_extraction_cache_identity({"name": "tab_x_gd", "params": {"texture_mode": "freeze"}})
+
+    _prepare_entity_features(GDTabXLike(), videos, "video", logs.append, dataset_root=str(tmp_path), feature_cache_identity=identity)
+
+    full = FullTabXLike()
+    _prepare_entity_features(full, videos, "video", logs.append, dataset_root=str(tmp_path), feature_cache_identity=identity)
+
+    assert full.calls == 1

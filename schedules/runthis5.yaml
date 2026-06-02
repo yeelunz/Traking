@@ -1,0 +1,811 @@
+﻿queue:
+  - label: "00_defs"
+    config:
+      seed: 42
+
+      dataset: &dataset_extendclen_5fold
+        root: "C:\\Users\\User\\Desktop\\code\\Traking\\dataset\\merged_extend_control_japan_plus_diseased_japan_20260420_plus_students_20260427_plus_chengda_diseased_20260518"
+        split:
+          method: subject_level
+          loso: false
+          ratios: [0.8, 0.2]
+          k_fold: 5
+
+      experiments: []
+
+      evaluation: &evaluation_defaults
+        evaluator: BasicEvaluator
+        restrict_to_gt_frames: true
+        visualize:
+          enabled: true
+          samples: 12
+          strategy: even_spread
+          include_detection: true
+          include_segmentation: true
+          ensure_first_last: true
+
+      output: &output_defaults
+        results_root: "results/extendclen_chengda0518_nnunet_tabx_tscv5_5fold_revopt_runthis5"
+
+      trajectory_filter: &trajectory_filter_defaults
+        bbox_strategy: area_constraint
+        filter_bbox_size: true
+        anchor_keep_ratio: 0.0
+        no_harm_guard: true
+        bbox_params:
+          macro_ratio: 0.08
+          macro_sigma: 2.0
+          micro_hw: 1
+          micro_sigma: 2.0
+          max_outlier_run: 1
+        traj_params:
+          macro_ratio: 0.08
+          macro_sigma: 2.0
+          micro_hw: 1
+          micro_sigma: 2.0
+          max_outlier_run: 1
+          sg_window: 1
+          sg_polyorder: 1
+
+      texture_pretrain: &texture_pretrain_defaults
+        backbone: convnext_tiny
+        input_size: 224
+        batch_size: 32
+        epochs: 30
+        lr: 1.0e-4
+        weight_decay: 1.0e-4
+        optimizer: adamw
+        scheduler: cosine
+        num_workers: 0
+        device: auto
+        amp: true
+        head_type: linear
+        hidden_dim: 256
+        dropout: 0.2
+        pretrained_imagenet: true
+        save_backbone_only: true
+        cache_enabled: true
+        cache_dir: "ckpt/texture_pretrain_cache"
+        seed: 42
+        max_frames_per_video: 128
+        val_ratio: 0.2
+
+      motion_pretrain: &motion_pretrain_defaults
+        epochs: 30
+        batch_size: 32
+        lr: 1.0e-3
+        weight_decay: 1.0e-4
+        device: auto
+        cache_enabled: true
+        cache_dir: "ckpt/motion_pretrain_cache"
+        seed: 42
+        val_ratio: 0.2
+
+      detector: &detector_yolo26l
+        weights: models/detection/yolo26l.pt
+        conf: 0.25
+        iou: 0.5
+        imgsz: 640
+        device: cuda
+        classes: null
+        max_det: 100
+        fallback_last_prediction: true
+        train_enabled: true
+        epochs: 30
+        batch: 8
+        lr0: 0.01
+        patience: 50
+        workers: 2
+        include_empty_frames: false
+        force_cpu_if_no_cuda: true
+
+      pipeline_clahe_yolo26l: &pipeline_clahe_yolo26l
+        - type: preproc
+          name: CLAHE
+          params: {}
+        - type: model
+          name: YOLOv11
+          params: *detector_yolo26l
+
+      segmentation_nnunet: &seg_nnunet
+        model:
+          name: nnunet
+          params:
+            in_channels: 3
+            classes: 1
+            dimension: 2
+            n_stages: 5
+            base_features: 32
+            max_features: 320
+            deep_supervision: false
+            return_highres_only: true
+        padding_min: 0.1
+        padding_max: 0.15
+        padding_inference: 0.15
+        jitter: 0.02
+        redundancy: 1
+        target_size: [256, 256]
+        epochs: 15
+        batch_size: 8
+        num_workers: 0
+        lr: 0.0005
+        weight_decay: 1.0e-5
+        dice_weight: 1.0
+        bce_weight: 1.0
+        threshold: 0.5
+        val_ratio: 0.1
+        seed: 1337
+        device: auto
+        train: true
+        inference_checkpoint: null
+
+      label_file: &label_file
+        "C:\\Users\\User\\Desktop\\code\\Traking\\dataset\\merged_extend_control_japan_plus_diseased_japan_20260420_plus_students_20260427_plus_chengda_diseased_20260518\\ann.txt"
+
+      fusion_concat: &fusion_concat
+        name: concat
+        params: {}
+
+      base_experiment: &base_experiment
+        preproc_scheme: "A"
+        pipeline: *pipeline_clahe_yolo26l
+
+      fe_tab_x_base_pretrain: &fe_tab_x_base_pretrain
+        name: tab_x
+        params: &fe_tab_x_pretrain_params
+          motion_mode: pretrain
+          texture_mode: pretrain
+          pretrained_backbone: true
+          n_texture_frames: 5
+          texture_image_size: 224
+          roi_pad_ratio: 0.15
+          moment_input_steps: 256
+          moment_device: auto
+          texture_device: auto
+          confidence_percentile: 0.30
+
+      fe_tsc_v5_base_pretrain: &fe_tsc_v5_base_pretrain
+        name: tsc_v5
+        params: &fe_tsc_v5_pretrain_params
+          texture_mode: pretrain
+          pretrained_backbone: true
+          n_steps: 256
+          interp_method: pchip
+          texture_image_size: 224
+          roi_pad_ratio: 0.15
+          texture_device: auto
+
+      feature_importance_shap_tab: &feature_importance_shap_tab
+        enabled: true
+        method: shap
+        defer_until_all_folds_done: true
+        parallel_folds: 4
+        shap:
+          algorithm: auto
+          max_background: 32
+          max_samples: 32
+          max_features: 64
+          max_evals: 129
+          batch_size: 64
+          random_state: 42
+
+      feature_importance_shap_tsc: &feature_importance_shap_tsc
+        enabled: true
+        method: shap
+        defer_until_all_folds_done: true
+        parallel_folds: 4
+        shap:
+          algorithm: auto
+          # TSC features are flattened channel x time-step vectors.  Full SHAP
+          # across every time point is very expensive, so explain the most
+          # variable flat features only.
+          max_background: 16
+          max_samples: 16
+          max_features: 32
+          max_evals: 65
+          batch_size: 32
+          random_state: 42
+
+      clf_tab_rf_base: &clf_tab_rf_base
+        enabled: true
+        rev_opt: false
+        fr: false
+        threshold:
+          method: fixed
+          value: 0.5
+        classifier:
+          name: random_forest
+          params:
+            n_estimators: 200
+            max_depth: null
+            min_samples_leaf: 1
+            class_weight: balanced
+            random_state: 42
+            n_jobs: -1
+        fusion_module: *fusion_concat
+        segmentation:
+          enabled: true
+        label_file: *label_file
+        level: video
+        feature_importance: *feature_importance_shap_tab
+
+      clf_tab_xgboost_base: &clf_tab_xgboost_base
+        enabled: true
+        rev_opt: false
+        fr: false
+        threshold:
+          method: fixed
+          value: 0.5
+        classifier:
+          name: xgboost
+          params:
+            n_estimators: 200
+            max_depth: 4
+            learning_rate: 0.05
+            subsample: 0.8
+            colsample_bytree: 0.8
+            gamma: 0.0
+            reg_lambda: 1.0
+            reg_alpha: 0.0
+            eval_metric: logloss
+            n_jobs: -1
+            random_state: 42
+        fusion_module: *fusion_concat
+        segmentation:
+          enabled: true
+        label_file: *label_file
+        level: video
+        feature_importance: *feature_importance_shap_tab
+
+      multirocket_params_base: &multirocket_params_base
+        n_kernels: 6250
+        ridge_alpha: 1.0e-3
+        seed: 42
+        n_vars: 8
+        n_steps: 256
+
+      patchtst_params_base: &patchtst_params_base
+        patch_len: 16
+        stride: 8
+        d_model: 32
+        ridge_alpha: 1.0e-3
+        seed: 42
+        n_vars: 8
+        n_steps: 256
+
+      clf_tsc_multirocket_base: &clf_tsc_multirocket_base
+        enabled: true
+        rev_opt: false
+        fr: false
+        threshold:
+          method: fixed
+          value: 0.5
+        classifier:
+          name: multirocket
+          params:
+            <<: *multirocket_params_base
+        fusion_module: *fusion_concat
+        segmentation:
+          enabled: true
+        label_file: *label_file
+        level: video
+        feature_importance: *feature_importance_shap_tsc
+
+      clf_tsc_patchtst_base: &clf_tsc_patchtst_base
+        enabled: true
+        rev_opt: false
+        fr: false
+        threshold:
+          method: fixed
+          value: 0.5
+        classifier:
+          name: patchtst
+          params:
+            <<: *patchtst_params_base
+        fusion_module: *fusion_concat
+        segmentation:
+          enabled: true
+        label_file: *label_file
+        level: video
+        feature_importance: *feature_importance_shap_tsc
+
+      common_run: &common_run
+        seed: 42
+        dataset: *dataset_extendclen_5fold
+        evaluation: *evaluation_defaults
+        output: *output_defaults
+        trajectory_filter: *trajectory_filter_defaults
+        texture_pretrain: *texture_pretrain_defaults
+        motion_pretrain: *motion_pretrain_defaults
+
+  - label: "tabx_rf"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tabx_rf"
+      classification:
+        <<: *clf_tab_rf_base
+        feature_extractor:
+          <<: *fe_tab_x_base_pretrain
+          name: tab_x
+      segmentation: *seg_nnunet
+
+  - label: "tabx_xgboost"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tabx_xgboost"
+      classification:
+        <<: *clf_tab_xgboost_base
+        feature_extractor:
+          <<: *fe_tab_x_base_pretrain
+          name: tab_x
+      segmentation: *seg_nnunet
+
+  - label: "tabxgd_rf"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tabxgd_rf"
+      classification:
+        <<: *clf_tab_rf_base
+        feature_extractor:
+          <<: *fe_tab_x_base_pretrain
+          name: tab_x_gd
+      segmentation: *seg_nnunet
+
+  - label: "tabxgd_xgboost"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tabxgd_xgboost"
+      classification:
+        <<: *clf_tab_xgboost_base
+        feature_extractor:
+          <<: *fe_tab_x_base_pretrain
+          name: tab_x_gd
+      segmentation: *seg_nnunet
+
+  - label: "tabxgm_rf"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tabxgm_rf"
+      classification:
+        <<: *clf_tab_rf_base
+        feature_extractor:
+          <<: *fe_tab_x_base_pretrain
+          name: tab_x_gm
+      segmentation: *seg_nnunet
+
+  - label: "tabxgm_xgboost"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tabxgm_xgboost"
+      classification:
+        <<: *clf_tab_xgboost_base
+        feature_extractor:
+          <<: *fe_tab_x_base_pretrain
+          name: tab_x_gm
+      segmentation: *seg_nnunet
+
+  - label: "tabxdm_rf"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tabxdm_rf"
+      classification:
+        <<: *clf_tab_rf_base
+        feature_extractor:
+          <<: *fe_tab_x_base_pretrain
+          name: tab_x_dm
+      segmentation: *seg_nnunet
+
+  - label: "tabxdm_xgboost"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tabxdm_xgboost"
+      classification:
+        <<: *clf_tab_xgboost_base
+        feature_extractor:
+          <<: *fe_tab_x_base_pretrain
+          name: tab_x_dm
+      segmentation: *seg_nnunet
+
+  - label: "tabxg_rf"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tabxg_rf"
+      classification:
+        <<: *clf_tab_rf_base
+        feature_extractor:
+          <<: *fe_tab_x_base_pretrain
+          name: tab_x_g
+      segmentation: *seg_nnunet
+
+  - label: "tabxg_xgboost"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tabxg_xgboost"
+      classification:
+        <<: *clf_tab_xgboost_base
+        feature_extractor:
+          <<: *fe_tab_x_base_pretrain
+          name: tab_x_g
+      segmentation: *seg_nnunet
+
+  - label: "tabxd_rf"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tabxd_rf"
+      classification:
+        <<: *clf_tab_rf_base
+        feature_extractor:
+          <<: *fe_tab_x_base_pretrain
+          name: tab_x_d
+      segmentation: *seg_nnunet
+
+  - label: "tabxd_xgboost"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tabxd_xgboost"
+      classification:
+        <<: *clf_tab_xgboost_base
+        feature_extractor:
+          <<: *fe_tab_x_base_pretrain
+          name: tab_x_d
+      segmentation: *seg_nnunet
+
+  - label: "tabxm_rf"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tabxm_rf"
+      classification:
+        <<: *clf_tab_rf_base
+        feature_extractor:
+          <<: *fe_tab_x_base_pretrain
+          name: tab_x_m
+      segmentation: *seg_nnunet
+
+  - label: "tabxm_xgboost"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tabxm_xgboost"
+      classification:
+        <<: *clf_tab_xgboost_base
+        feature_extractor:
+          <<: *fe_tab_x_base_pretrain
+          name: tab_x_m
+      segmentation: *seg_nnunet
+
+  - label: "tscv5_256_multirocket"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tscv5_256_multirocket"
+      classification:
+        <<: *clf_tsc_multirocket_base
+        feature_extractor:
+          <<: *fe_tsc_v5_base_pretrain
+          name: tsc_v5
+          params:
+            <<: *fe_tsc_v5_pretrain_params
+            n_steps: 256
+        classifier:
+          name: multirocket
+          params:
+            <<: *multirocket_params_base
+            n_vars: 8
+            n_steps: 256
+      segmentation: *seg_nnunet
+
+  - label: "tscv5_256_patchtst"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tscv5_256_patchtst"
+      classification:
+        <<: *clf_tsc_patchtst_base
+        feature_extractor:
+          <<: *fe_tsc_v5_base_pretrain
+          name: tsc_v5
+          params:
+            <<: *fe_tsc_v5_pretrain_params
+            n_steps: 256
+        classifier:
+          name: patchtst
+          params:
+            <<: *patchtst_params_base
+            n_vars: 8
+            n_steps: 256
+      segmentation: *seg_nnunet
+
+  - label: "tscv5gd_256_multirocket"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tscv5gd_256_multirocket"
+      classification:
+        <<: *clf_tsc_multirocket_base
+        feature_extractor:
+          <<: *fe_tsc_v5_base_pretrain
+          name: tsc_v5_gd
+          params:
+            <<: *fe_tsc_v5_pretrain_params
+            n_steps: 256
+        classifier:
+          name: multirocket
+          params:
+            <<: *multirocket_params_base
+            n_vars: 4
+            n_steps: 256
+      segmentation: *seg_nnunet
+
+  - label: "tscv5gd_256_patchtst"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tscv5gd_256_patchtst"
+      classification:
+        <<: *clf_tsc_patchtst_base
+        feature_extractor:
+          <<: *fe_tsc_v5_base_pretrain
+          name: tsc_v5_gd
+          params:
+            <<: *fe_tsc_v5_pretrain_params
+            n_steps: 256
+        classifier:
+          name: patchtst
+          params:
+            <<: *patchtst_params_base
+            n_vars: 4
+            n_steps: 256
+      segmentation: *seg_nnunet
+
+  - label: "tscv5gm_256_multirocket"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tscv5gm_256_multirocket"
+      classification:
+        <<: *clf_tsc_multirocket_base
+        feature_extractor:
+          <<: *fe_tsc_v5_base_pretrain
+          name: tsc_v5_gm
+          params:
+            <<: *fe_tsc_v5_pretrain_params
+            n_steps: 256
+        classifier:
+          name: multirocket
+          params:
+            <<: *multirocket_params_base
+            n_vars: 5
+            n_steps: 256
+      segmentation: *seg_nnunet
+
+  - label: "tscv5gm_256_patchtst"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tscv5gm_256_patchtst"
+      classification:
+        <<: *clf_tsc_patchtst_base
+        feature_extractor:
+          <<: *fe_tsc_v5_base_pretrain
+          name: tsc_v5_gm
+          params:
+            <<: *fe_tsc_v5_pretrain_params
+            n_steps: 256
+        classifier:
+          name: patchtst
+          params:
+            <<: *patchtst_params_base
+            n_vars: 5
+            n_steps: 256
+      segmentation: *seg_nnunet
+
+  - label: "tscv5dm_256_multirocket"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tscv5dm_256_multirocket"
+      classification:
+        <<: *clf_tsc_multirocket_base
+        feature_extractor:
+          <<: *fe_tsc_v5_base_pretrain
+          name: tsc_v5_dm
+          params:
+            <<: *fe_tsc_v5_pretrain_params
+            n_steps: 256
+        classifier:
+          name: multirocket
+          params:
+            <<: *multirocket_params_base
+            n_vars: 7
+            n_steps: 256
+      segmentation: *seg_nnunet
+
+  - label: "tscv5dm_256_patchtst"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tscv5dm_256_patchtst"
+      classification:
+        <<: *clf_tsc_patchtst_base
+        feature_extractor:
+          <<: *fe_tsc_v5_base_pretrain
+          name: tsc_v5_dm
+          params:
+            <<: *fe_tsc_v5_pretrain_params
+            n_steps: 256
+        classifier:
+          name: patchtst
+          params:
+            <<: *patchtst_params_base
+            n_vars: 7
+            n_steps: 256
+      segmentation: *seg_nnunet
+
+  - label: "tscv5g_256_multirocket"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tscv5g_256_multirocket"
+      classification:
+        <<: *clf_tsc_multirocket_base
+        feature_extractor:
+          <<: *fe_tsc_v5_base_pretrain
+          name: tsc_v5_g
+          params:
+            <<: *fe_tsc_v5_pretrain_params
+            n_steps: 256
+        classifier:
+          name: multirocket
+          params:
+            <<: *multirocket_params_base
+            n_vars: 1
+            n_steps: 256
+      segmentation: *seg_nnunet
+
+  - label: "tscv5g_256_patchtst"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tscv5g_256_patchtst"
+      classification:
+        <<: *clf_tsc_patchtst_base
+        feature_extractor:
+          <<: *fe_tsc_v5_base_pretrain
+          name: tsc_v5_g
+          params:
+            <<: *fe_tsc_v5_pretrain_params
+            n_steps: 256
+        classifier:
+          name: patchtst
+          params:
+            <<: *patchtst_params_base
+            n_vars: 1
+            n_steps: 256
+      segmentation: *seg_nnunet
+
+  - label: "tscv5d_256_multirocket"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tscv5d_256_multirocket"
+      classification:
+        <<: *clf_tsc_multirocket_base
+        feature_extractor:
+          <<: *fe_tsc_v5_base_pretrain
+          name: tsc_v5_d
+          params:
+            <<: *fe_tsc_v5_pretrain_params
+            n_steps: 256
+        classifier:
+          name: multirocket
+          params:
+            <<: *multirocket_params_base
+            n_vars: 3
+            n_steps: 256
+      segmentation: *seg_nnunet
+
+  - label: "tscv5d_256_patchtst"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tscv5d_256_patchtst"
+      classification:
+        <<: *clf_tsc_patchtst_base
+        feature_extractor:
+          <<: *fe_tsc_v5_base_pretrain
+          name: tsc_v5_d
+          params:
+            <<: *fe_tsc_v5_pretrain_params
+            n_steps: 256
+        classifier:
+          name: patchtst
+          params:
+            <<: *patchtst_params_base
+            n_vars: 3
+            n_steps: 256
+      segmentation: *seg_nnunet
+
+  - label: "tscv5m_256_multirocket"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tscv5m_256_multirocket"
+      classification:
+        <<: *clf_tsc_multirocket_base
+        feature_extractor:
+          <<: *fe_tsc_v5_base_pretrain
+          name: tsc_v5_m
+          params:
+            <<: *fe_tsc_v5_pretrain_params
+            n_steps: 256
+        classifier:
+          name: multirocket
+          params:
+            <<: *multirocket_params_base
+            n_vars: 4
+            n_steps: 256
+      segmentation: *seg_nnunet
+
+  - label: "tscv5m_256_patchtst"
+    config:
+      <<: *common_run
+      experiments:
+        - <<: *base_experiment
+          name: "nnunet_clahe_default_tscv5m_256_patchtst"
+      classification:
+        <<: *clf_tsc_patchtst_base
+        feature_extractor:
+          <<: *fe_tsc_v5_base_pretrain
+          name: tsc_v5_m
+          params:
+            <<: *fe_tsc_v5_pretrain_params
+            n_steps: 256
+        classifier:
+          name: patchtst
+          params:
+            <<: *patchtst_params_base
+            n_vars: 4
+            n_steps: 256
+      segmentation: *seg_nnunet
+
+

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import math
@@ -1165,8 +1166,10 @@ class SegmentationWorkflow:
                     use_bbox_raw: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
                     missing_bbox_input = False
                     interpolated_bbox_used = False
+                    fallback_bbox_used = False
                     bbox_source = "missing"
                     pad_fraction = float(self.cfg.padding_inference)
+                    fallback_bbox_valid = _normalize_bbox(getattr(pred, "bbox", None)) if pred is not None else None
 
                     if pred_bbox_valid is not None:
                         use_bbox_raw = pred_bbox_valid
@@ -1175,6 +1178,10 @@ class SegmentationWorkflow:
                         use_bbox_raw = interp_bbox_valid
                         bbox_source = str(getattr(interp_pred, "bbox_source", missing_roi_interp_source)).strip() or missing_roi_interp_source
                         interpolated_bbox_used = True
+                    elif fallback_bbox_valid is not None:
+                        use_bbox_raw = fallback_bbox_valid
+                        bbox_source = str(getattr(pred, "bbox_source", "detector")).strip() or "detector"
+                        fallback_bbox_used = True
                     else:
                         missing_bbox_input = True
 
@@ -1195,7 +1202,10 @@ class SegmentationWorkflow:
                             pass
                         try:
                             same_frame_pred.is_fallback = bool(
-                                getattr(same_frame_pred, "is_fallback", False) or missing_bbox_input or interpolated_bbox_used
+                                getattr(same_frame_pred, "is_fallback", False)
+                                or missing_bbox_input
+                                or interpolated_bbox_used
+                                or fallback_bbox_used
                             )
                         except Exception:
                             pass
@@ -1205,7 +1215,10 @@ class SegmentationWorkflow:
                             pass
                         try:
                             pred.is_fallback = bool(
-                                getattr(pred, "is_fallback", False) or missing_bbox_input or interpolated_bbox_used
+                                getattr(pred, "is_fallback", False)
+                                or missing_bbox_input
+                                or interpolated_bbox_used
+                                or fallback_bbox_used
                             )
                         except Exception:
                             pass
@@ -1230,7 +1243,12 @@ class SegmentationWorkflow:
                             confidence=getattr(pred, "confidence", None),
                             confidence_components=getattr(pred, "confidence_components", None),
                             segmentation=getattr(pred, "segmentation", None),
-                            is_fallback=bool(getattr(pred, "is_fallback", False) or missing_bbox_input or interpolated_bbox_used),
+                            is_fallback=bool(
+                                getattr(pred, "is_fallback", False)
+                                or missing_bbox_input
+                                or interpolated_bbox_used
+                                or fallback_bbox_used
+                            ),
                             bbox_source=bbox_source,
                         )
                     else:
@@ -1441,9 +1459,11 @@ class SegmentationWorkflow:
                     pad_fraction = float(self.cfg.padding_inference)
                     missing_bbox_input = False
                     interpolated_bbox_used = False
+                    fallback_bbox_used = False
                     pred_bbox_valid = _normalize_bbox(getattr(pred, "bbox", None)) if _is_valid_detection_anchor(pred) else None
                     interp_pred = interpolated_by_frame.get(int(frame_idx))
                     interp_bbox_valid = _normalize_bbox(getattr(interp_pred, "bbox", None)) if interp_pred is not None else None
+                    fallback_bbox_valid = _normalize_bbox(getattr(pred, "bbox", None))
 
                     use_bbox_raw: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
                     bbox_source = "missing"
@@ -1454,6 +1474,10 @@ class SegmentationWorkflow:
                         use_bbox_raw = interp_bbox_valid
                         bbox_source = str(getattr(interp_pred, "bbox_source", missing_roi_interp_source)).strip() or missing_roi_interp_source
                         interpolated_bbox_used = True
+                    elif fallback_bbox_valid is not None:
+                        use_bbox_raw = fallback_bbox_valid
+                        bbox_source = str(getattr(pred, "bbox_source", "detector")).strip() or "detector"
+                        fallback_bbox_used = True
                     else:
                         missing_bbox_input = True
 
@@ -1467,7 +1491,7 @@ class SegmentationWorkflow:
                             pred.is_fallback = True  # type: ignore[attr-defined]
                         except Exception:
                             pass
-                    elif interpolated_bbox_used:
+                    elif interpolated_bbox_used or fallback_bbox_used:
                         try:
                             pred.is_fallback = True  # type: ignore[attr-defined]
                         except Exception:
@@ -1489,7 +1513,10 @@ class SegmentationWorkflow:
                             pass
                         try:
                             same_frame_pred.is_fallback = bool(
-                                getattr(same_frame_pred, "is_fallback", False) or missing_bbox_input or interpolated_bbox_used
+                                getattr(same_frame_pred, "is_fallback", False)
+                                or missing_bbox_input
+                                or interpolated_bbox_used
+                                or fallback_bbox_used
                             )
                         except Exception:
                             pass
@@ -2239,6 +2266,26 @@ class SegmentationWorkflow:
         if self.model is not None:
             self.model.to(self.device)
         return True
+
+    def release_resources(self) -> None:
+        if self.model is not None:
+            try:
+                self.model.eval()
+            except Exception:
+                pass
+            try:
+                self.model.to("cpu")
+            except Exception:
+                pass
+            self.model = None
+        self.preprocs = []
+        self.roi_preprocs = []
+        gc.collect()
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
 
 __all__ = ["SegmentationWorkflow", "AUTO_MASK_RUNTIME_AVAILABLE"]

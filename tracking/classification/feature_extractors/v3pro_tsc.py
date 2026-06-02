@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import os
 from collections import OrderedDict
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
@@ -125,6 +129,8 @@ class TimeSeriesV3ProFeatureExtractor(TrajectoryFeatureExtractor):
         "roi_pad_ratio": 0.2,
         "texture_batch_size": 64,
         "texture_device": "auto",
+        "texture_inference_cache_enabled": True,
+        "texture_inference_cache_dir": "ckpt/texture_inference_cache",
     }
 
     def __init__(self, params: Optional[Dict[str, Any]] = None):
@@ -155,6 +161,8 @@ class TimeSeriesV3ProFeatureExtractor(TrajectoryFeatureExtractor):
         self._roi_pad_ratio = float(cfg.get("roi_pad_ratio", 0.2))
         self._texture_batch_size = int(cfg.get("texture_batch_size", 64))
         self._texture_device = str(cfg.get("texture_device", "auto"))
+        self._texture_inference_cache_enabled = bool(cfg.get("texture_inference_cache_enabled", True))
+        self._texture_inference_cache_dir = Path(str(cfg.get("texture_inference_cache_dir", "ckpt/texture_inference_cache")))
         _runtime_pp = dict(cfg.get("_runtime_texture_preprocessing") or {})
         self._runtime_global_preprocs, self._runtime_roi_preprocs = _build_runtime_preprocs_from_cfg(_runtime_pp)
 
@@ -169,6 +177,65 @@ class TimeSeriesV3ProFeatureExtractor(TrajectoryFeatureExtractor):
         self._channel_std: Optional[np.ndarray] = None
         self._texture_wrapper = None
 
+    def _texture_ts_cache_path(
+        self,
+        samples: Sequence[FramePrediction],
+        video_path: Optional[str],
+        n_steps: int,
+    ) -> Optional[Path]:
+        if not self._texture_inference_cache_enabled or not video_path:
+            return None
+        try:
+            video_abs = os.path.abspath(str(video_path))
+            vstat = os.stat(video_abs)
+            ckpt = str(self._texture_pretrain_ckpt or "")
+            ckpt_abs = os.path.abspath(ckpt) if ckpt else ""
+            cstat = os.stat(ckpt_abs) if ckpt_abs and os.path.exists(ckpt_abs) else None
+            sample_payload: List[Dict[str, Any]] = []
+            for idx, sample in enumerate(samples or []):
+                seg = getattr(sample, "segmentation", None)
+                roi_bbox = getattr(seg, "roi_bbox", None) if seg is not None else None
+                sample_payload.append(
+                    {
+                        "frame_index": int(getattr(sample, "frame_index", idx)),
+                        "bbox": [
+                            round(float(v), 4)
+                            for v in (getattr(sample, "bbox", None) or (0, 0, 0, 0))
+                        ],
+                        "roi_bbox": (
+                            [round(float(v), 4) for v in roi_bbox]
+                            if roi_bbox is not None and len(roi_bbox) == 4
+                            else None
+                        ),
+                    }
+                )
+            payload = {
+                "schema": "tsc_texture_ts_v1",
+                "video": video_abs,
+                "video_size": int(vstat.st_size),
+                "video_mtime_ns": int(vstat.st_mtime_ns),
+                "ckpt": ckpt_abs,
+                "ckpt_size": int(cstat.st_size) if cstat is not None else None,
+                "ckpt_mtime_ns": int(cstat.st_mtime_ns) if cstat is not None else None,
+                "mode": str(self._texture_mode),
+                "backbone": str(self._texture_backbone),
+                "texture_dim": int(self._texture_dim),
+                "texture_embedding_dim": int(getattr(self, "_texture_embedding_dim", self._texture_dim)),
+                "image_size": int(self._texture_image_size),
+                "roi_pad_ratio": float(self._roi_pad_ratio),
+                "n_steps": int(n_steps),
+                "runtime_preprocs": {
+                    "global": [getattr(p, "name", p.__class__.__name__) for p in self._runtime_global_preprocs],
+                    "roi": [getattr(p, "name", p.__class__.__name__) for p in self._runtime_roi_preprocs],
+                },
+                "samples": sample_payload,
+            }
+            packed = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+            key = hashlib.sha256(packed.encode("utf-8")).hexdigest()
+            return self._texture_inference_cache_dir / f"tsc_{key}.npz"
+        except Exception:  # noqa: BLE001
+            return None
+
     def feature_order(self, level: str = "video") -> Sequence[str]:
         return self._video_keys
 
@@ -178,7 +245,7 @@ class TimeSeriesV3ProFeatureExtractor(TrajectoryFeatureExtractor):
         self._texture_wrapper = TextureBackboneWrapper(
             mode=self._texture_mode,
             backbone_name=self._texture_backbone,
-            texture_dim=self._texture_dim,
+            texture_dim=int(getattr(self, "_texture_embedding_dim", self._texture_dim)),
             image_size=self._texture_image_size,
             pretrain_ckpt=self._texture_pretrain_ckpt,
             pretrained_imagenet=True,
@@ -201,6 +268,16 @@ class TimeSeriesV3ProFeatureExtractor(TrajectoryFeatureExtractor):
         out = np.zeros((n_steps, self._texture_dim), dtype=np.float32)
         if not samples or not video_path:
             return out
+
+        cache_path = self._texture_ts_cache_path(samples, video_path, n_steps)
+        if cache_path is not None and cache_path.exists():
+            try:
+                cached = np.load(cache_path, allow_pickle=False)
+                arr = np.asarray(cached["texture_ts"], dtype=np.float32)
+                if arr.shape == out.shape:
+                    return arr.copy()
+            except Exception:  # noqa: BLE001
+                pass
 
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
@@ -261,6 +338,7 @@ class TimeSeriesV3ProFeatureExtractor(TrajectoryFeatureExtractor):
         import torch
 
         device = next(wrapper.parameters()).device
+        texture_embedding_dim = int(getattr(self, "_texture_embedding_dim", self._texture_dim))
         bs = max(1, self._texture_batch_size)
         for start in range(0, len(rois), bs):
             end = min(start + bs, len(rois))
@@ -272,8 +350,29 @@ class TimeSeriesV3ProFeatureExtractor(TrajectoryFeatureExtractor):
                     emb = wrapper._forward_backbone(x_norm).detach().cpu().numpy().astype(np.float32)
                 else:
                     emb = wrapper(xb).detach().cpu().numpy().astype(np.float32)
+                prob = None
+                prob_fn = getattr(wrapper, "positive_probabilities", None)
+                if callable(prob_fn):
+                    prob_t = prob_fn(xb)
+                    if prob_t is not None:
+                        prob = prob_t.detach().cpu().numpy().astype(np.float32)
             for j, row in enumerate(range(start, end)):
-                out[valid_indices[row]] = emb[j]
+                n_emb = min(texture_embedding_dim, emb.shape[1], out.shape[1])
+                out[valid_indices[row], :n_emb] = emb[j, :n_emb]
+                if prob is not None and out.shape[1] > texture_embedding_dim:
+                    out[valid_indices[row], texture_embedding_dim] = float(prob[j])
+        if cache_path is not None:
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                np.savez_compressed(
+                    cache_path,
+                    texture_ts=out.astype(np.float32, copy=False),
+                    n_steps=np.asarray([int(n_steps)], dtype=np.int32),
+                    texture_dim=np.asarray([int(self._texture_dim)], dtype=np.int32),
+                    batch_size=np.asarray([int(self._texture_batch_size)], dtype=np.int32),
+                )
+            except Exception:  # noqa: BLE001
+                pass
         return out
 
     def extract_video(

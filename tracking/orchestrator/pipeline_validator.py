@@ -11,7 +11,6 @@ NON_DIFFERENTIABLE_CLASSIFIERS = {
     "decision_tree",
     "svm",
     "xgboost",
-    "lightgbm",
     "tabpfn_v2",
     "tabpfn_2_5",
     "tabpfn25",

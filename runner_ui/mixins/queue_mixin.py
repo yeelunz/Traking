@@ -136,8 +136,57 @@ class QueueMixin:
         return True
 
     def _queue_read_schedule_file(self, path: str):
-        with open(path, 'r', encoding='utf-8') as f:
-            text = f.read()
+        # Try multiple encodings to handle various file formats
+        text = None
+        for encoding in ['utf-8', 'utf-8-sig', 'latin-1', 'gbk', 'big5', 'cp1252']:
+            try:
+                with open(path, 'r', encoding=encoding, errors='ignore') as f:
+                    text = f.read()
+                break
+            except (UnicodeDecodeError, LookupError):
+                continue
+        
+        if text is None:
+            # Fallback: read as utf-8 with replacement
+            with open(path, 'r', encoding='utf-8', errors='replace') as f:
+                text = f.read()
+        
+        # Clean problematic characters and fix common YAML indentation issues
+        import re
+        text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]', '', text)
+        
+        # Fix indentation iteratively: convert 10-space indented config lines to 8 spaces
+        # These are incorrect indentations that follow roi_pad_ratio/moment_* lines
+        max_iterations = 5
+        for iteration in range(max_iterations):
+            lines = text.split('\n')
+            fixed_lines = []
+            changed = False
+            
+            for i, line in enumerate(lines):
+                # Check if this is a 10-space indented line that should be 8
+                if line.startswith('          ') and not line.startswith('            '):
+                    # Check if it matches config keys that should be at 8-space level
+                    if any(key in line for key in ['moment_input_steps:', 'moment_device:', 'texture_device:']):
+                        # Check if previous line is at 8-space level
+                        if i > 0:
+                            prev_line = lines[i - 1]
+                            prev_indent = len(prev_line) - len(prev_line.lstrip(' '))
+                            prev_content = prev_line.strip()
+                            # If previous line is at 8-space level, fix this line
+                            if prev_indent == 8 and any(key in prev_content for key in 
+                                                        ['roi_pad_ratio:', 'moment_input_steps:', 
+                                                         'moment_device:', 'texture_device:']):
+                                # Convert this line to 8 spaces
+                                line = '        ' + line[10:]
+                                changed = True
+                
+                fixed_lines.append(line)
+            
+            text = '\n'.join(fixed_lines)
+            if not changed:
+                break
+        
         try:
             import yaml  # type: ignore
 

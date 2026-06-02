@@ -85,6 +85,14 @@ class SegmentationCropDataset(Dataset):
         # roi preprocs apply to ROI crops after cropping
         self.roi_preprocs: List[PreprocessingModule] = list(roi_preprocs or [])
 
+        # --- Phase 1: Parse annotations & collect frame records (fast, serial) ---
+        _all_video_records: List[
+            Tuple[
+                str,
+                List[Tuple[int, Tuple[float, float, float, float], Optional[str]]],
+                Optional[Tuple[int, int]],
+            ]
+        ] = []
         for video_path in video_paths:
             ann = self._get_annotation(video_path)
             if not ann:
@@ -105,10 +113,25 @@ class SegmentationCropDataset(Dataset):
                 bbox = tuple(item.get("bbox", (0.0, 0.0, 0.0, 0.0)))
                 mask_path = item.get("mask_path")
                 frame_records.append((int(frame_idx), bbox, mask_path))
+            _all_video_records.append((video_path, frame_records, image_shape))
 
-            validity_map = self._prefetch_mask_validity_for_video(video_path, frame_records)
+        # --- Phase 2: Prefetch & cache ALL masks across videos in parallel ---
+        _all_pending_masks: List[Tuple[str, str]] = []
+        for _vp, _fr, _ in _all_video_records:
+            _seen_mp: set = set()
+            for _, _, _mp in _fr:
+                if _mp and _mp not in _seen_mp:
+                    _seen_mp.add(_mp)
+                    if (_vp, _mp) not in self._mask_valid_cache:
+                        _all_pending_masks.append((_vp, _mp))
+        self._prefetch_and_cache_masks(_all_pending_masks)
+
+        # --- Phase 3: Build entries using cached validity ---
+        for video_path, frame_records, image_shape in _all_video_records:
             for frame_idx, bbox, mask_path in frame_records:
-                has_content = validity_map.get(mask_path) if mask_path else False
+                has_content = False
+                if mask_path:
+                    has_content = self._mask_valid_cache.get((video_path, mask_path), False)
                 if not has_content:
                     self.empty_masks.append((video_path, int(frame_idx)))
                     continue
@@ -125,6 +148,7 @@ class SegmentationCropDataset(Dataset):
                         )
                     )
 
+        # --- Phase 4: Preload frames to RAM (parallel per-video) ---
         if self.cache_frames_in_ram and self.entries:
             self._preload_frames_to_ram()
 
@@ -378,12 +402,62 @@ class SegmentationCropDataset(Dataset):
         return frame
 
     def _preload_frames_to_ram(self) -> None:
-        # Preload unique (video, frame) keys once so epoch-1 avoids disk I/O stalls.
+        """Preload unique frames into RAM using parallel per-video decode threads.
+
+        Each thread opens its own ``cv2.VideoCapture`` to sidestep
+        thread-safety issues.  Frames within each video are read in sorted
+        order to maximise sequential-read performance and minimise seeks.
+        """
         unique_keys = {(entry.video_path, int(entry.frame_index)) for entry in self.entries}
-        for video_path, frame_index in unique_keys:
-            if (video_path, frame_index) in self._frame_cache:
+        # Group by video, skip already-cached frames
+        video_frames: Dict[str, List[int]] = {}
+        for vp, fi in unique_keys:
+            if (vp, fi) in self._frame_cache:
                 continue
-            _ = self._load_frame(video_path, frame_index)
+            video_frames.setdefault(vp, []).append(fi)
+        if not video_frames:
+            return
+        for vp in video_frames:
+            video_frames[vp].sort()
+
+        def _decode_video(
+            video_path: str, frame_indices: List[int],
+        ) -> List[Tuple[int, np.ndarray]]:
+            cap = cv2.VideoCapture(video_path)
+            if not cap.isOpened():
+                return []
+            out: List[Tuple[int, np.ndarray]] = []
+            last_read = -1
+            for fi in frame_indices:
+                if fi != last_read + 1:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, fi)
+                ok, frame = cap.read()
+                if ok:
+                    out.append((fi, frame))
+                    last_read = fi
+                else:
+                    last_read = -1
+            cap.release()
+            return out
+
+        worker_count = min(max(1, self.mask_preprocess_workers), len(video_frames))
+        if worker_count <= 1:
+            for vp, fis in video_frames.items():
+                for fi, frame in _decode_video(vp, fis):
+                    self._frame_cache[(vp, fi)] = frame
+        else:
+            with ThreadPoolExecutor(max_workers=worker_count) as ex:
+                fut_map = {
+                    ex.submit(_decode_video, vp, fis): vp
+                    for vp, fis in video_frames.items()
+                }
+                for fut in as_completed(fut_map):
+                    vp = fut_map[fut]
+                    try:
+                        for fi, frame in fut.result():
+                            self._frame_cache[(vp, fi)] = frame
+                    except Exception:
+                        pass
 
     def _get_video_capture(self, video_path: str) -> Tuple[Optional[cv2.VideoCapture], bool]:
         if not self.reuse_video_capture:
@@ -511,6 +585,75 @@ class SegmentationCropDataset(Dataset):
             if mp:
                 self._mask_valid_cache[(video_path, mp)] = bool(ok)
         return validity
+
+    def _load_and_clean_mask_from_disk_full(
+        self, video_path: str, mask_path: Optional[str],
+    ) -> Tuple[Optional[str], Optional[np.ndarray]]:
+        """Read a mask, apply fill_holes + keep_largest_component, return ``(abs_path, cleaned)``.
+
+        Unlike ``_mask_has_content_from_disk`` which discards the cleaned
+        result, this helper preserves it so the caller can cache the
+        processed mask and avoid duplicate work during training.
+        """
+        if not mask_path:
+            return None, None
+        abs_path = self._resolve_mask_abs_path(video_path, mask_path)
+        if abs_path is None:
+            return None, None
+        try:
+            mask = cv2.imread(abs_path, cv2.IMREAD_GRAYSCALE)
+        except Exception:
+            return abs_path, None
+        if mask is None:
+            return abs_path, None
+        cleaned = self._clean_binary_mask(mask)
+        return abs_path, cleaned
+
+    def _prefetch_and_cache_masks(
+        self, pending: List[Tuple[str, str]],
+    ) -> None:
+        """Validate and optionally cache cleaned masks for all pending items.
+
+        This replaces the per-video ``_prefetch_mask_validity_for_video``
+        approach with a single pass across *all* videos so the full worker
+        pool is utilised for the entire batch at once.  When
+        ``cache_masks_in_ram`` is enabled the cleaned masks are also stored
+        into ``_mask_cache``, eliminating the duplicate fill_holes /
+        keep_largest_component work that would otherwise happen again during
+        training.
+        """
+        if not pending:
+            return
+
+        worker_count = min(max(1, self.mask_preprocess_workers), len(pending))
+
+        def _process(vp: str, mp: str) -> Tuple[str, str, Optional[str], Optional[np.ndarray]]:
+            abs_path, cleaned = self._load_and_clean_mask_from_disk_full(vp, mp)
+            return vp, mp, abs_path, cleaned
+
+        results: List[Tuple[str, str, Optional[str], Optional[np.ndarray]]] = []
+        if worker_count <= 1:
+            for vp, mp in pending:
+                results.append(_process(vp, mp))
+        else:
+            with ThreadPoolExecutor(max_workers=worker_count) as ex:
+                fut_map = {
+                    ex.submit(_process, vp, mp): (vp, mp)
+                    for vp, mp in pending
+                }
+                for fut in as_completed(fut_map):
+                    try:
+                        results.append(fut.result())
+                    except Exception:
+                        vp, mp = fut_map[fut]
+                        results.append((vp, mp, None, None))
+
+        for vp, mp, abs_path, cleaned in results:
+            has_content = cleaned is not None
+            self._mask_valid_cache[(vp, mp)] = has_content
+            if self.cache_masks_in_ram and abs_path is not None:
+                cache_key = (vp, abs_path)
+                self._mask_cache[cache_key] = cleaned
 
     def _load_mask(self, video_path: str, mask_path: Optional[str]) -> Optional[np.ndarray]:
         abs_path = self._resolve_mask_abs_path(video_path, mask_path)

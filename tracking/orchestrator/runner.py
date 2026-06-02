@@ -1,4 +1,5 @@
 from __future__ import annotations
+import gc
 import os
 import json
 import time
@@ -6,6 +7,7 @@ import hashlib
 import copy
 import math
 import importlib
+import shutil
 from datetime import datetime
 from contextlib import contextmanager
 from typing import Dict, Any, List, Callable, Optional, Sequence, Tuple
@@ -19,12 +21,15 @@ except Exception as exc:  # pragma: no cover
 
 from ..core.registry import PREPROC_REGISTRY, MODEL_REGISTRY, EVAL_REGISTRY
 from ..utils.annotations import load_coco_vid
-from ..core.interfaces import FramePrediction
+from ..core.interfaces import FramePrediction, SegmentationData
 from ..data.dataset_manager import COCOJsonDatasetManager, SimpleDataset
 # classification modules
-from ..classification.engine import run_subject_classification
+from ..classification.engine import run_deferred_feature_importance_jobs, run_subject_classification
 from ..classification.metrics import summarise_classification
 from ..segmentation import SegmentationWorkflow
+from ..segmentation.metrics import summarise_metrics as summarise_segmentation_metrics
+from ..segmentation.utils import compute_mask_stats
+from ..segmentation.workflow import _build_prediction_output_dir
 # import built-in plugins to populate registries
 from ..preproc import clahe  # noqa: F401
 from ..preproc import augment  # noqa: F401
@@ -85,6 +90,15 @@ def _load_annotations_for_videos(video_paths: Sequence[str]) -> Dict[str, Dict[s
     return annotations
 
 
+def _per_video_artifact_dir(root_dir: str, subject_id: Any, video_stem: str) -> str:
+    """Build a stable per-video directory while avoiding duplicated path segments."""
+    stem = str(video_stem).strip() or "video"
+    subj = str(subject_id).strip() if subject_id is not None else ""
+    if not subj or subj.casefold() == stem.casefold():
+        return os.path.join(root_dir, stem)
+    return os.path.join(root_dir, subj, stem)
+
+
 class PipelineRunner:
     def __init__(
         self,
@@ -118,6 +132,8 @@ class PipelineRunner:
         self._persistent_det_cache_file: str = os.path.join(_global_cache_dir, "detector_cache.json")
         self._persistent_seg_cache_file: str = os.path.join(_global_cache_dir, "segmentation_cache.json")
         self._persistent_clf_cache_file: str = os.path.join(_global_cache_dir, "classification_cache.json")
+        self._inference_cache_root: str = os.path.join(_global_cache_dir, "inference_cache")
+        os.makedirs(self._inference_cache_root, exist_ok=True)
         self._logger = logger
         self._log_file: Optional[str] = None
         self._progress_cb = progress_cb
@@ -136,6 +152,84 @@ class PipelineRunner:
         d = os.path.join(self.results_root, f"{ts}_{name}")
         os.makedirs(d, exist_ok=True)
         return d
+
+    @staticmethod
+    def _stable_hash_payload(payload: Any) -> str:
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _path_fingerprint(path: Any) -> Dict[str, Any]:
+        if not path:
+            return {"path": None}
+        try:
+            p = os.path.abspath(str(path))
+            st = os.stat(p)
+            return {"path": p, "mtime_ns": int(st.st_mtime_ns), "size": int(st.st_size)}
+        except Exception:
+            return {"path": str(path)}
+
+    @staticmethod
+    def _prediction_rows(predictions: Sequence[FramePrediction]) -> List[Dict[str, Any]]:
+        rows: List[Dict[str, Any]] = []
+        for p in predictions or []:
+            row: Dict[str, Any] = {
+                "frame_index": int(getattr(p, "frame_index", -1)),
+                "bbox": [float(v) for v in getattr(p, "bbox", (0.0, 0.0, 0.0, 0.0))],
+                "score": getattr(p, "score", None),
+                "bbox_source": str(getattr(p, "bbox_source", "detector") or "detector"),
+            }
+            conf_val = getattr(p, "confidence", None)
+            if conf_val is not None:
+                row["confidence"] = float(conf_val)
+            components = getattr(p, "confidence_components", None)
+            if components:
+                row["components"] = {str(k): float(v) for k, v in components.items()}
+            if bool(getattr(p, "is_fallback", False)):
+                row["fallback"] = True
+            rows.append(row)
+        return rows
+
+    @staticmethod
+    def _predictions_from_rows(rows: Any) -> List[FramePrediction]:
+        predictions: List[FramePrediction] = []
+        if not isinstance(rows, list):
+            return predictions
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            try:
+                bbox_raw = row.get("bbox", (0.0, 0.0, 0.0, 0.0))
+                x, y, w, h = [float(v) for v in bbox_raw]
+                pred = FramePrediction(
+                    frame_index=int(row.get("frame_index", -1)),
+                    bbox=(x, y, w, h),
+                    score=(float(row["score"]) if row.get("score") is not None else None),
+                    confidence=(float(row["confidence"]) if row.get("confidence") is not None else None),
+                    confidence_components=(
+                        {str(k): float(v) for k, v in row.get("components", {}).items()}
+                        if isinstance(row.get("components"), dict) else None
+                    ),
+                    is_fallback=bool(row.get("fallback", False)),
+                    bbox_source=str(row.get("bbox_source", "detector") or "detector"),
+                )
+                predictions.append(pred)
+            except Exception:
+                continue
+        return predictions
+
+    def _inference_cache_dir(self, stage: str, key: str) -> str:
+        return os.path.join(self._inference_cache_root, str(stage), str(key))
+
+    def _copy_tree_contents(self, src: str, dst: str) -> bool:
+        if not os.path.isdir(src):
+            return False
+        try:
+            os.makedirs(dst, exist_ok=True)
+            shutil.copytree(src, dst, dirs_exist_ok=True)
+            return True
+        except Exception:
+            return False
 
     # ------------------------------------------------------------------
     # Persistent detector cache helpers
@@ -280,6 +374,131 @@ class PipelineRunner:
                 pass
 
     @staticmethod
+    def _clear_mutable_container(obj: Any) -> bool:
+        clear_fn = getattr(obj, "clear", None)
+        if not callable(clear_fn):
+            return False
+        try:
+            clear_fn()
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _release_torch_like_module(obj: Any) -> None:
+        if obj is None:
+            return
+        try:
+            eval_fn = getattr(obj, "eval", None)
+            if callable(eval_fn):
+                eval_fn()
+        except Exception:
+            pass
+        try:
+            to_fn = getattr(obj, "to", None)
+            if callable(to_fn):
+                to_fn("cpu")
+        except Exception:
+            pass
+
+    def _release_runtime_object(self, obj: Any) -> bool:
+        if obj is None:
+            return False
+        released = False
+        release_fn = getattr(obj, "release_resources", None)
+        if callable(release_fn):
+            try:
+                release_fn()
+                released = True
+            except Exception as exc:
+                self._log(
+                    f"[Runtime] Warning: release_resources() failed for {type(obj).__name__}: {exc}",
+                    to_console=False,
+                )
+        for attr_name in ("model", "_model", "backbone", "proj"):
+            try:
+                value = getattr(obj, attr_name, None)
+            except Exception:
+                continue
+            if value is None:
+                continue
+            self._release_torch_like_module(value)
+            try:
+                setattr(obj, attr_name, None)
+            except Exception:
+                pass
+            released = True
+        return released
+
+    def _release_runtime_caches(self) -> Dict[str, int]:
+        released: Dict[str, int] = {}
+        try:
+            from ..classification.feature_extractors.v5 import clear_moment_pipeline_cache
+
+            released["moment_pipelines"] = int(clear_moment_pipeline_cache() or 0)
+        except Exception as exc:
+            self._log(f"[Runtime] Warning: failed to clear MOMENT cache: {exc}", to_console=False)
+        try:
+            from ..classification.feature_extractors.v6 import clear_depth_scale_cache
+
+            released["depth_scale_entries"] = int(clear_depth_scale_cache() or 0)
+        except Exception as exc:
+            self._log(f"[Runtime] Warning: failed to clear depth-scale cache: {exc}", to_console=False)
+        try:
+            from ..utils.init_bbox import clear_yolo_model_cache
+
+            released["yolo_models"] = int(clear_yolo_model_cache() or 0)
+        except Exception as exc:
+            self._log(f"[Runtime] Warning: failed to clear YOLO cache: {exc}", to_console=False)
+        return released
+
+    def _flush_runtime_memory(self) -> bool:
+        gc.collect()
+        try:
+            import torch  # type: ignore
+        except Exception:
+            return False
+        if not torch.cuda.is_available():
+            return False
+        try:
+            torch.cuda.synchronize()
+        except Exception:
+            pass
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+        try:
+            torch.cuda.ipc_collect()
+        except Exception:
+            pass
+        return True
+
+    def _cleanup_experiment_runtime(
+        self,
+        *,
+        objects: Optional[Sequence[Any]] = None,
+        collections: Optional[Sequence[Any]] = None,
+        clear_global_caches: bool = True,
+    ) -> Dict[str, Any]:
+        released_objects = 0
+        cleared_collections = 0
+        for obj in objects or []:
+            if self._release_runtime_object(obj):
+                released_objects += 1
+        for collection in collections or []:
+            if self._clear_mutable_container(collection):
+                cleared_collections += 1
+        caches = self._release_runtime_caches() if clear_global_caches else {}
+        cuda_flushed = self._flush_runtime_memory()
+        return {
+            "released_objects": released_objects,
+            "cleared_collections": cleared_collections,
+            "caches": caches,
+            "cuda_flushed": cuda_flushed,
+        }
+
+    @staticmethod
     def _flag_to_bool(value: Any) -> bool:
         """Parse common bool-like values from YAML/JSON configs."""
         if isinstance(value, bool):
@@ -361,6 +580,14 @@ class PipelineRunner:
         ratios = split_cfg.get("ratios", [0.8, 0.2])
         k_fold = int(split_cfg.get("k_fold", 1) or 1)
         loso_enabled = str(method).lower() == "loso" or bool(split_cfg.get("loso", False))
+        method_key = str(method).strip().lower()
+        full_kfold_enabled = (
+            not loso_enabled
+            and k_fold > 1
+            and method_key in {"kfold", "k-fold", "k_fold", "cross_validation", "cv"}
+        )
+        outer_cv_enabled = bool(loso_enabled or full_kfold_enabled)
+        split_method_name = "loso" if loso_enabled else ("kfold" if full_kfold_enabled else method)
         self._log(f"Dataset root: {self.dataset_root}")
         self._log(f"Results root: {self.results_root}")
         def _rel_path(path: str) -> str:
@@ -449,6 +676,21 @@ class PipelineRunner:
                 if max_folds > 0 and len(loso_folds) >= max_folds:
                     break
             self._log(f"LOSO folds prepared: {len(loso_folds)} subjects")
+        elif full_kfold_enabled:
+            try:
+                max_folds = int(split_cfg.get("max_folds") or 0)
+            except Exception:
+                max_folds = 0
+            dm.last_split_method = "subject_level"
+            for fold_idx, fold in enumerate(dm.k_fold(k_fold, seed=self.seed)):
+                if max_folds > 0 and fold_idx >= max_folds:
+                    break
+                train_ds = fold.get("train")
+                test_ds = fold.get("val")
+                if train_ds is None or test_ds is None:
+                    continue
+                loso_folds.append({"subject": f"kfold-{fold_idx+1:02d}", "train": train_ds, "test": test_ds})
+            self._log(f"K-Fold pipeline folds prepared: {len(loso_folds)} folds")
         else:
             # accept [train,test] or [train,val,test]; always map to (train, 0.0, test)
             if isinstance(ratios, list) and len(ratios) == 2:
@@ -472,7 +714,7 @@ class PipelineRunner:
                 "missing_annotations": len(missing_ann),
                 "missing_preview": [_rel_path(p) for p in missing_ann[:5]],
                 "split": {
-                    "method": "loso" if loso_enabled else method,
+                    "method": split_method_name,
                     "ratios": ratios,
                     "k_fold": k_fold,
                     "fold": fold_idx + 1,
@@ -486,10 +728,10 @@ class PipelineRunner:
             }
             return info
 
-        if loso_enabled and not loso_folds:
-            self._log("[Dataset] No LOSO folds could be built (no subjects).")
+        if outer_cv_enabled and not loso_folds:
+            self._log("[Dataset] No cross-validation folds could be built.")
             return
-        if not loso_enabled:
+        if not outer_cv_enabled:
             self._log(
                 f"Dataset split created (train/test). Train videos: {len(loso_folds[0]['train'])} | Test videos: {len(loso_folds[0]['test'])}"
             )
@@ -538,6 +780,7 @@ class PipelineRunner:
             train_dataset: Any,
             subject_id: Optional[str],
             fold_index: int,
+            val_dataset: Any = None,
         ) -> Dict[str, Any]:
             detector_preprocs: List[Dict[str, Any]] = []
             for step in exp_cfg.get("pipeline", []) or []:
@@ -561,6 +804,12 @@ class PipelineRunner:
                 train_videos = sorted({train_dataset[i]["video_path"] for i in range(len(train_dataset))})
             except Exception:
                 train_videos = []
+            val_videos: List[str] = []
+            if val_dataset is not None:
+                try:
+                    val_videos = sorted({val_dataset[i]["video_path"] for i in range(len(val_dataset))})
+                except Exception:
+                    val_videos = []
 
             signature_payload = {
                 "detector_models": detector_models,
@@ -568,6 +817,7 @@ class PipelineRunner:
                 "preproc_scheme": scheme_key,
                 "dataset_root": self.dataset_root,
                 "train_videos": train_videos,
+                "val_videos": val_videos,
                 "subject": subject_id,
                 "fold": fold_index + 1,
             }
@@ -609,6 +859,10 @@ class PipelineRunner:
             seg_model_name_hint: str,
             subject_id: Optional[str],
             fold_index: int,
+            *,
+            runtime_preprocessing: Optional[Dict[str, Any]] = None,
+            split_name: str = "",
+            schema_version: int = 2,
         ) -> Dict[str, Any]:
             payload = {
                 "feature_extractor": clf_cfg.get("feature_extractor", {}),
@@ -621,10 +875,27 @@ class PipelineRunner:
                 "subject": subject_id,
                 "fold": fold_index + 1,
             }
+            if int(schema_version) >= 2:
+                payload.update(
+                    {
+                        "schema": 2,
+                        "threshold": clf_cfg.get("threshold", {}),
+                        "level": clf_cfg.get("level"),
+                        "rev_opt": bool(clf_cfg.get("rev_opt", False)),
+                        "fr": bool(clf_cfg.get("fr", False)),
+                        "fusion_module": clf_cfg.get("fusion_module", {}),
+                        "runtime_preprocessing": runtime_preprocessing or {},
+                        "split_method": split_name,
+                        "texture_pretrain": self.cfg.get("texture_pretrain", {}),
+                        "motion_pretrain": self.cfg.get("motion_pretrain", {}),
+                        "trajectory_filter": self.cfg.get("trajectory_filter", {}),
+                    }
+                )
             sig_raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
             return {"key": hashlib.sha256(sig_raw.encode("utf-8")).hexdigest(), "payload": payload}
 
         loso_clf_out_dirs: Dict[str, List[str]] = {}
+        loso_deferred_fi_done: set[str] = set()
 
         def _read_json_file(path: str) -> Optional[Any]:
             if not os.path.exists(path):
@@ -638,6 +909,79 @@ class PipelineRunner:
         def _write_json_file(path: str, payload: Any) -> None:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=2)
+
+        def _max_deferred_fi_workers() -> int:
+            max_fi_workers = 0
+            explicit = False
+            any_deferred = False
+            for _exp in self.cfg.get("experiments", []):
+                for _step in _exp.get("pipeline", []):
+                    if not isinstance(_step, dict) or _step.get("type") != "classification":
+                        continue
+                    _fi_cfg = (_step.get("params") or {}).get("feature_importance")
+                    if not isinstance(_fi_cfg, dict):
+                        continue
+                    if bool(
+                        _fi_cfg.get("defer")
+                        or _fi_cfg.get("defer_until_all_folds_done")
+                        or _fi_cfg.get("posthoc")
+                    ):
+                        any_deferred = True
+                    if "parallel_folds" not in _fi_cfg:
+                        continue
+                    try:
+                        explicit = True
+                        max_fi_workers = max(max_fi_workers, int(_fi_cfg.get("parallel_folds", 1) or 1))
+                    except Exception:
+                        pass
+            if explicit:
+                return max(1, int(max_fi_workers or 1))
+            if any_deferred:
+                cpu_count = os.cpu_count() or 2
+                return max(1, min(4, max(1, cpu_count // 2)))
+            return max_fi_workers
+
+        def _collect_deferred_fi_jobs(fold_dirs: Sequence[str]) -> List[str]:
+            jobs: List[str] = []
+            for _out_dir in fold_dirs:
+                _artefacts_path = os.path.join(_out_dir, "classification", "artefacts.json")
+                _artefacts = _read_json_file(_artefacts_path)
+                if not isinstance(_artefacts, dict) or not bool(_artefacts.get("feature_importance_deferred")):
+                    continue
+                _job_name = _artefacts.get("feature_importance_job_file")
+                if isinstance(_job_name, str) and _job_name:
+                    _job_path = os.path.join(_out_dir, "classification", _job_name)
+                    if os.path.exists(_job_path):
+                        jobs.append(_job_path)
+            return jobs
+
+        def _run_all_deferred_fi_after_schedule(exp_to_fold_dirs: Dict[str, List[str]]) -> None:
+            jobs: List[str] = []
+            seen: set[str] = set()
+            for _exp_name, _fold_dirs in exp_to_fold_dirs.items():
+                if _exp_name in loso_deferred_fi_done:
+                    continue
+                for _job in _collect_deferred_fi_jobs(_fold_dirs):
+                    _job_abs = os.path.abspath(_job)
+                    if _job_abs in seen:
+                        continue
+                    seen.add(_job_abs)
+                    jobs.append(_job)
+            if not jobs:
+                return
+            workers = _max_deferred_fi_workers()
+            self._log(
+                "[Classification] Running deferred feature importance after schedule "
+                f"({len(jobs)} job(s), workers={workers}).",
+                to_console=True,
+            )
+            run_deferred_feature_importance_jobs(
+                jobs,
+                max_workers=workers,
+                logger=self._log,
+            )
+            for _exp_name in exp_to_fold_dirs.keys():
+                loso_deferred_fi_done.add(_exp_name)
 
         def _safe_binary_label(value: Any) -> Optional[int]:
             try:
@@ -804,6 +1148,8 @@ class PipelineRunner:
                 if loso_enabled:
                     subj_tag = subject or f"fold{fold_idx+1}"
                     suffix = f"_loso_{subj_tag}"
+                elif full_kfold_enabled:
+                    suffix = f"_kfold_{fold_idx+1:02d}"
                 out_dir = self._timestamp_dir(exp_name + suffix)
                 experiment_start = time.perf_counter()
                 out_cfg = self.cfg.get("output", {}) or {}
@@ -839,10 +1185,10 @@ class PipelineRunner:
                         "relative_output": rel_out,
                         "pipeline": pipeline_summary,
                         "k_fold": k_fold,
-                        "split_method": "loso" if loso_enabled else method,
+                        "split_method": split_method_name,
                         "ratios": ratios,
-                        "fold": fold_idx + 1 if loso_enabled else None,
-                        "total_folds": folds_total if loso_enabled else None,
+                        "fold": fold_idx + 1 if outer_cv_enabled else None,
+                        "total_folds": folds_total if outer_cv_enabled else None,
                         "subject": subject,
                         "detection_only": bool(exp_detection_only),
                     },
@@ -907,6 +1253,14 @@ class PipelineRunner:
                 meta.setdefault("artifacts", {})["run_log"] = self._log_file
                 _dump_meta()
 
+                models: List[Tuple[str, Any]] = []
+                final_models: List[Tuple[str, Any]] = []
+                seg_workflow: Optional[SegmentationWorkflow] = None
+                test_predictions: Dict[str, Any] = {}
+                raw_test_predictions: Dict[str, Any] = {}
+                test_annotations: Dict[str, Any] = {}
+                seg_metrics_by_model: Dict[str, Any] = {}
+
             # If no experiments were defined, skip this fold (e.g., defs-only queue entries)
             if not self.cfg.get("experiments"):
                 continue
@@ -964,6 +1318,67 @@ class PipelineRunner:
 
             # factory for model(s) to ensure fresh instance per fold/final
             model_steps = [step for step in exp.get("pipeline", []) if step.get("type") == "model"]
+
+            def _parse_finite_float(value: Any) -> Optional[float]:
+                try:
+                    num = float(value)
+                except Exception:
+                    return None
+                if not math.isfinite(num):
+                    return None
+                return num
+
+            def _infer_detector_conf_default(steps: Sequence[Dict[str, Any]]) -> Optional[float]:
+                for model_step in steps:
+                    params = model_step.get("params", {})
+                    if not isinstance(params, dict):
+                        continue
+                    for key in (
+                        "conf",
+                        "confidence",
+                        "confidence_threshold",
+                        "score_thresh",
+                        "score_threshold",
+                    ):
+                        if key not in params:
+                            continue
+                        parsed = _parse_finite_float(params.get(key))
+                        if parsed is not None:
+                            return parsed
+                return None
+
+            seg_cfg_base = dict(self.cfg.get("segmentation", {}) or {})
+            detector_conf_default = _infer_detector_conf_default(model_steps)
+            seg_threshold_aliases = (
+                "detection_conf_threshold",
+                "detector_conf_threshold",
+                "confidence_threshold",
+                "tau_conf",
+            )
+
+            shared_conf_threshold: Optional[float] = None
+            for threshold_key in seg_threshold_aliases:
+                if threshold_key not in seg_cfg_base:
+                    continue
+                parsed = _parse_finite_float(seg_cfg_base.get(threshold_key))
+                if parsed is not None:
+                    shared_conf_threshold = parsed
+                    break
+            if shared_conf_threshold is None:
+                shared_conf_threshold = detector_conf_default if detector_conf_default is not None else 0.5
+                if detector_conf_default is not None:
+                    self._log(
+                        "[Config] segmentation.detection_conf_threshold not set; "
+                        f"inherit detector conf={detector_conf_default:.6g} for repair/segmentation."
+                    )
+
+            if not math.isfinite(shared_conf_threshold):
+                shared_conf_threshold = 0.5
+
+            # Normalize to a single canonical key so all downstream consumers use the same value.
+            seg_cfg_runtime = dict(seg_cfg_base)
+            seg_cfg_runtime["detection_conf_threshold"] = float(shared_conf_threshold)
+
             def build_models():
                 ms = []
                 for step in model_steps:
@@ -1058,14 +1473,11 @@ class PipelineRunner:
                 viz_samples = max(1, int(viz_cfg.get("samples", 10) or 10))
                 viz_include_detection = bool(viz_cfg.get("include_detection", True))
                 preserve_full_trajectory = bool((phase == "test") and (not exp_detection_only))
-                seg_cfg_shared = self.cfg.get("segmentation", {}) or {}
+                seg_cfg_shared = seg_cfg_runtime
                 missing_interp_cfg = dict(seg_cfg_shared.get("missing_roi_interpolation", {}) or {})
-                try:
-                    shared_conf_threshold = float(seg_cfg_shared.get("detection_conf_threshold", 0.5))
-                except Exception:
-                    shared_conf_threshold = 0.5
-                if not math.isfinite(shared_conf_threshold):
-                    shared_conf_threshold = 0.5
+                shared_conf_threshold_eval = float(seg_cfg_shared.get("detection_conf_threshold", shared_conf_threshold))
+                if not math.isfinite(shared_conf_threshold_eval):
+                    shared_conf_threshold_eval = float(shared_conf_threshold)
                 try:
                     shared_interp_max_gap = int(missing_interp_cfg.get("max_gap", 30))
                 except Exception:
@@ -1077,24 +1489,7 @@ class PipelineRunner:
                 ).strip() or "missing_roi_interpolated"
 
                 def _serialize_predictions(pl: Sequence[FramePrediction]) -> List[Dict[str, Any]]:
-                    rows: List[Dict[str, Any]] = []
-                    for p in pl:
-                        row: Dict[str, Any] = {
-                            "frame_index": int(getattr(p, "frame_index", -1)),
-                            "bbox": list(getattr(p, "bbox", (0.0, 0.0, 0.0, 0.0))),
-                            "score": getattr(p, "score", None),
-                            "bbox_source": str(getattr(p, "bbox_source", "detector") or "detector"),
-                        }
-                        conf_val = getattr(p, "confidence", None)
-                        if conf_val is not None:
-                            row["confidence"] = conf_val
-                        components = getattr(p, "confidence_components", None)
-                        if components:
-                            row["components"] = {k: float(v) for k, v in components.items()}
-                        if bool(getattr(p, "is_fallback", False)):
-                            row["fallback"] = True
-                        rows.append(row)
-                    return rows
+                    return self._prediction_rows(pl)
 
                 _video_frame_indices_cache: Dict[str, List[int]] = {}
 
@@ -1156,6 +1551,112 @@ class PipelineRunner:
                     if not subj or subj.casefold() == stem.casefold():
                         return os.path.join(root_dir, stem)
                     return os.path.join(root_dir, subj, stem)
+
+                cache_cfg = self.cfg.get("inference_cache", {})
+                if not isinstance(cache_cfg, dict):
+                    cache_cfg = {}
+                detector_infer_cache_enabled = bool(cache_cfg.get("detector", cache_cfg.get("enabled", True)))
+
+                def _path_fingerprint(path: Any) -> Dict[str, Any]:
+                    if not path:
+                        return {"path": None}
+                    try:
+                        p = os.path.abspath(str(path))
+                        st = os.stat(p)
+                        return {"path": p, "mtime_ns": int(st.st_mtime_ns), "size": int(st.st_size)}
+                    except Exception:
+                        return {"path": str(path)}
+
+                def _model_inference_identity(model_name: str, model: Any) -> Dict[str, Any]:
+                    ckpt = (
+                        getattr(model, "_codex_loaded_checkpoint", None)
+                        or getattr(model, "_weights_path", None)
+                        or getattr(model, "weights", None)
+                        or getattr(model, "_checkpoint_arg", None)
+                        or getattr(model, "_custom_checkpoint", None)
+                    )
+                    attrs: Dict[str, Any] = {}
+                    for attr in (
+                        "conf", "iou", "imgsz", "max_det", "classes", "min_confidence",
+                        "inference_batch", "_device_str",
+                    ):
+                        if hasattr(model, attr):
+                            try:
+                                attrs[attr] = getattr(model, attr)
+                            except Exception:
+                                pass
+                    preproc_desc: List[str] = []
+                    for preproc in getattr(model, "preprocs", []) or []:
+                        preproc_desc.append(type(preproc).__name__)
+                    return {
+                        "model_name": str(getattr(model, "name", model_name)),
+                        "class": type(model).__name__,
+                        "checkpoint": _path_fingerprint(ckpt),
+                        "attrs": attrs,
+                        "model_preprocs": preproc_desc,
+                    }
+
+                def _detector_inference_cache_key(
+                    *,
+                    model_name: str,
+                    model: Any,
+                    video_path: str,
+                    frames_targeted: Optional[Sequence[int]],
+                ) -> str:
+                    payload = {
+                        "schema": 1,
+                        "stage": "detector_inference",
+                        "phase": str(phase),
+                        "video": _path_fingerprint(video_path),
+                        "model": _model_inference_identity(model_name, model),
+                        "eval": {
+                            "restrict_to_gt_frames": bool(restrict_to_gt_frames),
+                            "preserve_full_trajectory": bool(preserve_full_trajectory),
+                            "frames_targeted": [int(v) for v in frames_targeted] if frames_targeted else None,
+                        },
+                        "repair": {
+                            "confidence_threshold": float(shared_conf_threshold_eval),
+                            "interp_max_gap": int(shared_interp_max_gap),
+                            "interp_source": str(shared_interp_source),
+                        },
+                        "trajectory_filter": self.cfg.get("trajectory_filter", {}),
+                        "preproc_scheme": str(scheme),
+                    }
+                    return self._stable_hash_payload(payload)
+
+                def _read_detector_inference_cache(cache_key: str) -> Optional[Tuple[List[FramePrediction], List[FramePrediction]]]:
+                    cache_dir = self._inference_cache_dir("detection", cache_key)
+                    pred_path = os.path.join(cache_dir, "predictions.json")
+                    raw_path = os.path.join(cache_dir, "raw_predictions.json")
+                    if not (os.path.exists(pred_path) and os.path.exists(raw_path)):
+                        return None
+                    try:
+                        with open(pred_path, "r", encoding="utf-8") as f:
+                            repaired_rows = json.load(f)
+                        with open(raw_path, "r", encoding="utf-8") as f:
+                            raw_rows = json.load(f)
+                    except Exception:
+                        return None
+                    repaired = self._predictions_from_rows(repaired_rows)
+                    raw = self._predictions_from_rows(raw_rows)
+                    if not repaired and not raw:
+                        return None
+                    return repaired, raw
+
+                def _write_detector_inference_cache(
+                    cache_key: str,
+                    repaired: Sequence[FramePrediction],
+                    raw: Sequence[FramePrediction],
+                ) -> None:
+                    cache_dir = self._inference_cache_dir("detection", cache_key)
+                    try:
+                        os.makedirs(cache_dir, exist_ok=True)
+                        with open(os.path.join(cache_dir, "predictions.json"), "w", encoding="utf-8") as f:
+                            json.dump(self._prediction_rows(repaired), f, ensure_ascii=False, indent=2)
+                        with open(os.path.join(cache_dir, "raw_predictions.json"), "w", encoding="utf-8") as f:
+                            json.dump(self._prediction_rows(raw), f, ensure_ascii=False, indent=2)
+                    except Exception:
+                        pass
                 # Determine models used and initialize prediction collectors
                 use_models = models_list or models
                 for model_name, _m in use_models:
@@ -1192,48 +1693,69 @@ class PipelineRunner:
                         model_iter = tqdm(use_models, desc=f"Models@{os.path.basename(vp)}", unit="mdl", leave=False)
                     for model_name, model in model_iter:
                         frames_targeted = None
-                        start_time = time.perf_counter()
-                        try:
-                            # If we only evaluate GT frames and the model supports sparse inference,
-                            # request predictions only on those frames (useful for detection-based ML models)
-                            if (not preserve_full_trajectory) and restrict_to_gt_frames and hasattr(model, 'predict_frames'):
-                                gt_frames_sorted = sorted([int(fi) for fi, boxes in gt.get("frames", {}).items() if boxes])
-                                frames_targeted = gt_frames_sorted
-                                preds = model.predict_frames(vp, gt_frames_sorted)  # type: ignore[attr-defined]
-                            else:
-                                preds = model.predict(vp)
-                        except Exception as e:
-                            # Log the failure and continue to next model/video
-                            self._log(f"[ERROR] Predict failed | model={getattr(model,'name',model_name)} video={os.path.basename(vp)} error={e}")
-                            preds = []
-                        elapsed = time.perf_counter() - start_time
                         disp = getattr(model, 'name', model_name)
-                        raw_preds = list(preds or [])
-                        if preserve_full_trajectory:
-                            repair_query_frames = _all_video_frame_indices(vp)
-                            if not repair_query_frames:
+                        if (not preserve_full_trajectory) and restrict_to_gt_frames and hasattr(model, 'predict_frames'):
+                            frames_targeted = sorted([int(fi) for fi, boxes in gt.get("frames", {}).items() if boxes])
+                        detector_cache_key: Optional[str] = None
+                        cached_pair: Optional[Tuple[List[FramePrediction], List[FramePrediction]]] = None
+                        if detector_infer_cache_enabled and phase == "test":
+                            detector_cache_key = _detector_inference_cache_key(
+                                model_name=str(model_name),
+                                model=model,
+                                video_path=vp,
+                                frames_targeted=frames_targeted,
+                            )
+                            cached_pair = _read_detector_inference_cache(detector_cache_key)
+                        if cached_pair is not None:
+                            repaired_preds, raw_preds = cached_pair
+                            preds = raw_preds
+                            elapsed = 0.0
+                            self._log(
+                                f"[DetInferCache] Hit | model={disp} video={os.path.basename(vp)}",
+                                to_console=(tqdm is None),
+                            )
+                        else:
+                            start_time = time.perf_counter()
+                            try:
+                                # If we only evaluate GT frames and the model supports sparse inference,
+                                # request predictions only on those frames (useful for detection-based ML models)
+                                if frames_targeted is not None and hasattr(model, 'predict_frames'):
+                                    preds = model.predict_frames(vp, list(frames_targeted))  # type: ignore[attr-defined]
+                                else:
+                                    preds = model.predict(vp)
+                            except Exception as e:
+                                # Log the failure and continue to next model/video
+                                self._log(f"[ERROR] Predict failed | model={getattr(model,'name',model_name)} video={os.path.basename(vp)} error={e}")
+                                preds = []
+                            elapsed = time.perf_counter() - start_time
+                            raw_preds = list(preds or [])
+                            if preserve_full_trajectory:
+                                repair_query_frames = _all_video_frame_indices(vp)
+                                if not repair_query_frames:
+                                    repair_query_frames = sorted({
+                                        int(getattr(p, "frame_index", -1))
+                                        for p in raw_preds
+                                        if getattr(p, "frame_index", None) is not None and int(getattr(p, "frame_index", -1)) >= 0
+                                    })
+                            elif restrict_to_gt_frames and gt_frames_nonempty:
+                                repair_query_frames = sorted(gt_frames_nonempty)
+                            else:
                                 repair_query_frames = sorted({
                                     int(getattr(p, "frame_index", -1))
                                     for p in raw_preds
                                     if getattr(p, "frame_index", None) is not None and int(getattr(p, "frame_index", -1)) >= 0
                                 })
-                        elif restrict_to_gt_frames and gt_frames_nonempty:
-                            repair_query_frames = sorted(gt_frames_nonempty)
-                        else:
-                            repair_query_frames = sorted({
-                                int(getattr(p, "frame_index", -1))
-                                for p in raw_preds
-                                if getattr(p, "frame_index", None) is not None and int(getattr(p, "frame_index", -1)) >= 0
-                            })
-                        repaired_preds = repair_predictions_for_query_frames(
-                            raw_preds,
-                            query_frame_indices=repair_query_frames,
-                            confidence_threshold=shared_conf_threshold,
-                            min_known_points=3,
-                            interpolated_bbox_source=shared_interp_source,
-                            missing_bbox_source="missing",
-                            interpolation_max_gap=shared_interp_max_gap,
-                        )
+                            repaired_preds = repair_predictions_for_query_frames(
+                                raw_preds,
+                                query_frame_indices=repair_query_frames,
+                                confidence_threshold=shared_conf_threshold_eval,
+                                min_known_points=3,
+                                interpolated_bbox_source=shared_interp_source,
+                                missing_bbox_source="missing",
+                                interpolation_max_gap=shared_interp_max_gap,
+                            )
+                            if detector_cache_key:
+                                _write_detector_inference_cache(detector_cache_key, repaired_preds, raw_preds)
                         pv_predictions[disp] = repaired_preds
                         predictions_all.setdefault(disp, []).extend(repaired_preds)
                         raw_predictions_all.setdefault(disp, []).extend(raw_preds)
@@ -1531,29 +2053,31 @@ class PipelineRunner:
 
                 return per_model_video_predictions, per_model_video_raw_predictions
 
-            # k-fold within training for validation
-            if k_fold > 1 and len(train_ds) > 0:
+            # Detector-only k-fold validation is for holdout schedules.  For
+            # full pipeline k-fold, each outer fold runs detector->seg->cls.
+            detector_k_fold = 1 if full_kfold_enabled else k_fold
+            if detector_k_fold > 1 and len(train_ds) > 0:
                 with stage_scope(
                     "detector_kfold",
                     "detection",
-                    {"folds": k_fold, "train_videos": len(train_ds)},
+                    {"folds": detector_k_fold, "train_videos": len(train_ds)},
                 ) as stage_entry:
-                    self._log(f"Running {k_fold}-Fold validation on training set…")
+                    self._log(f"Running {detector_k_fold}-Fold validation on training set")
                     train_vids = [train_ds[i]["video_path"] for i in range(len(train_ds))]
                     rng = random.Random(self.seed)
                     vids = train_vids[:]
                     rng.shuffle(vids)
                     # Round-robin allocation for even fold sizes
-                    fold_bins: list[list[str]] = [[] for _ in range(k_fold)]
+                    fold_bins: list[list[str]] = [[] for _ in range(detector_k_fold)]
                     for _rr_idx, _rr_v in enumerate(vids):
-                        fold_bins[_rr_idx % k_fold].append(_rr_v)
+                        fold_bins[_rr_idx % detector_k_fold].append(_rr_v)
                     fold_summaries = []
-                    fold_iter = range(k_fold)
+                    fold_iter = range(detector_k_fold)
                     if tqdm is not None:
-                        fold_iter = tqdm(range(k_fold), total=k_fold, desc="K-Fold", unit="fold")
+                        fold_iter = tqdm(range(detector_k_fold), total=detector_k_fold, desc="K-Fold", unit="fold")
                     for fi in fold_iter:
                         phase_key = f"kfold-{fi+1}"
-                        self._progress('kfold_fold', fi + 1, k_fold, {'exp': exp_name})
+                        self._progress('kfold_fold', fi + 1, detector_k_fold, {'exp': exp_name})
                         val_vids = fold_bins[fi]
                         trn_vids = [v for v in vids if v not in set(val_vids)]
                         val_ds = SimpleDataset(val_vids, dm.ann_by_video)
@@ -1561,12 +2085,39 @@ class PipelineRunner:
                         fold_dir = os.path.join(train_root, "detection", f"fold_{fi+1}")
                         os.makedirs(fold_dir, exist_ok=True)
                         fold_models = build_models()
+                        fold_sig = _detector_signature(
+                            exp,
+                            scheme,
+                            trn_ds,
+                            f"kfold-{fi+1}",
+                            fold_idx,
+                            val_dataset=val_ds,
+                        )
                         for model_name, model in fold_models:
                             if not hasattr(model, "train"):
                                 continue
+                            cached = detector_reuse_cache.get(fold_sig["key"], {}).get(model_name)
+                            cached_ckpt = cached.get("checkpoint") if isinstance(cached, dict) else None
+                            if cached_ckpt and os.path.exists(cached_ckpt) and hasattr(model, "load_checkpoint"):
+                                try:
+                                    model.load_checkpoint(cached_ckpt)
+                                    try:
+                                        setattr(model, "_codex_loaded_checkpoint", cached_ckpt)
+                                    except Exception:
+                                        pass
+                                    self._log(
+                                        f"[Train] Reuse detector k-fold | model={model_name} | fold={fi+1}/{detector_k_fold} | ckpt={cached_ckpt}",
+                                        to_console=(tqdm is None),
+                                    )
+                                    continue
+                                except Exception as e:
+                                    self._log(
+                                        f"[DetectorCache] k-fold cache load failed | model={model_name} | fold={fi+1}/{detector_k_fold} | error={e}",
+                                        to_console=(tqdm is None),
+                                    )
                             if len(trn_ds) == 0:
                                 self._log(
-                                    f"[Train] Skipped (no annotated data) | model={model_name} | fold={fi+1}/{k_fold}"
+                                    f"[Train] Skipped (no annotated data) | model={model_name} | fold={fi+1}/{detector_k_fold}"
                                 )
                                 continue
                             allow_train = getattr(model, "train_enabled", True)
@@ -1578,12 +2129,12 @@ class PipelineRunner:
                                     pass
                             if not allow_train:
                                 self._log(
-                                    f"[Train] Skipped (disabled) | model={model_name} | fold={fi+1}/{k_fold}",
+                                    f"[Train] Skipped (disabled) | model={model_name} | fold={fi+1}/{detector_k_fold}",
                                     to_console=(tqdm is None),
                                 )
                                 continue
                             self._log(
-                                f"[Train] Fold {fi+1}/{k_fold} | model={model_name} | train_videos={len(trn_ds)} val_videos={len(val_ds)}"
+                                f"[Train] Fold {fi+1}/{detector_k_fold} | model={model_name} | train_videos={len(trn_ds)} val_videos={len(val_ds)}"
                             )
                             try:
                                 ret = model.train(
@@ -1594,11 +2145,35 @@ class PipelineRunner:
                                 )
                                 if isinstance(ret, dict):
                                     self._log(f"[Train] Result: {ret}", to_console=(tqdm is None))
+                                    best_ckpt = ret.get("best_ckpt") or ret.get("best_checkpoint") or ret.get("checkpoint")
+                                    if best_ckpt and os.path.exists(best_ckpt):
+                                        try:
+                                            setattr(model, "_codex_loaded_checkpoint", best_ckpt)
+                                        except Exception:
+                                            pass
+                                        cache_entry: Dict[str, Any] = {
+                                            "checkpoint": best_ckpt,
+                                            "signature": fold_sig.get("payload"),
+                                            "trained_at": datetime.utcnow().isoformat() + "Z",
+                                        }
+                                        detector_reuse_cache.setdefault(fold_sig["key"], {})[model_name] = cache_entry
+                                        self._save_entry_to_persistent_cache(
+                                            fold_sig["key"], model_name, cache_entry
+                                        )
+                                        self._log(
+                                            f"[DetectorCache] Saved k-fold detector | model={model_name} | fold={fi+1}/{detector_k_fold} | sig={fold_sig['key'][:16]}...",
+                                            to_console=False,
+                                        )
                             except Exception as e:
                                 self._log(
                                     f"[ERROR] Training failed | model={model_name} fold={fi+1} error={e}\n{_tb.format_exc()}"
                                 )
                         _, _ = run_on_dataset(val_ds, fold_dir, models_list=fold_models, phase=phase_key)
+                        self._cleanup_experiment_runtime(
+                            objects=[model for _, model in fold_models],
+                            clear_global_caches=False,
+                        )
+                        fold_models.clear()
                         try:
                             with open(os.path.join(fold_dir, "metrics", "summary.json"), "r", encoding="utf-8") as f:
                                 fold_summaries.append(json.load(f))
@@ -1661,7 +2236,7 @@ class PipelineRunner:
                         json.dump(agg_out, f, ensure_ascii=False, indent=2)
                     stage_entry["aggregated_metrics"] = agg_out
                     per_fold_details = {}
-                    for fi in range(k_fold):
+                    for fi in range(detector_k_fold):
                         key = f"kfold-{fi+1}"
                         info = stage_metrics_collector.get(key)
                         if info:
@@ -1699,17 +2274,17 @@ class PipelineRunner:
                     meta.setdefault("artifacts", {})["kfold_dir"] = comp_dir
                     _dump_meta()
                     self._log("K-Fold validation finished. Aggregates saved.", to_console=(tqdm is None))
-            elif k_fold > 1:
+            elif detector_k_fold > 1:
                 _record_stage_skip(
                     "detector_kfold",
                     "detection",
                     "no annotated training videos available",
-                    {"folds": k_fold, "train_videos": len(train_ds)},
+                    {"folds": detector_k_fold, "train_videos": len(train_ds)},
                 )
 
             # final training on full train and evaluate on test
             else:
-                if k_fold > 1:
+                if detector_k_fold > 1:
                     self._log("[Train] Skipping k-fold validation (no annotated videos).")
 
             final_models = build_models()
@@ -1736,6 +2311,10 @@ class PipelineRunner:
                     if cached_ckpt and os.path.exists(cached_ckpt) and hasattr(model, "load_checkpoint"):
                         try:
                             model.load_checkpoint(cached_ckpt)
+                            try:
+                                setattr(model, "_codex_loaded_checkpoint", cached_ckpt)
+                            except Exception:
+                                pass
                             report["status"] = "reused"
                             report["checkpoint"] = cached_ckpt
                             report["reuse_signature"] = det_sig.get("key")
@@ -1784,6 +2363,10 @@ class PipelineRunner:
                                 )
                             best_ckpt = ret.get("best_ckpt") or ret.get("best_checkpoint") or ret.get("checkpoint")
                             if best_ckpt and os.path.exists(best_ckpt):
+                                try:
+                                    setattr(model, "_codex_loaded_checkpoint", best_ckpt)
+                                except Exception:
+                                    pass
                                 cache_entry: Dict[str, Any] = {
                                     "checkpoint": best_ckpt,
                                     "signature": det_sig.get("payload"),
@@ -1828,6 +2411,17 @@ class PipelineRunner:
                     stage_entry.setdefault("artifacts", {})["predictions_dir"] = detection_metrics.get("predictions_dir")
                     stage_entry.setdefault("artifacts", {})["raw_predictions_dir"] = detection_metrics.get("raw_predictions_dir")
                 _dump_meta()
+                _detector_release = self._cleanup_experiment_runtime(
+                    objects=[model for _, model in final_models],
+                    clear_global_caches=False,
+                )
+                final_models.clear()
+                if _detector_release.get("released_objects"):
+                    self._log(
+                        "[Runtime] Released detector models after detector_eval "
+                        f"(count={_detector_release['released_objects']}, cuda_flushed={_detector_release['cuda_flushed']})",
+                        to_console=False,
+                    )
 
             if exp_detection_only:
                 self._log(
@@ -1871,13 +2465,26 @@ class PipelineRunner:
                 meta["runtime"]["duration_sec"] = max(0.0, time.perf_counter() - experiment_start)
                 meta["runtime"]["stages"] = len(stage_records)
                 _dump_meta()
+                self._cleanup_experiment_runtime(
+                    objects=[model for _, model in models],
+                    collections=[
+                        models,
+                        final_models,
+                        test_predictions,
+                        raw_test_predictions,
+                        stage_metrics_collector,
+                        preprocs,
+                        preprocs_roi,
+                    ],
+                    clear_global_caches=True,
+                )
                 continue
 
             # Keep an immutable copy of raw detector outputs for diagnostics/visual comparison.
             raw_test_predictions = copy.deepcopy(raw_test_predictions) if raw_test_predictions else {}
 
             # segmentation stage (mandatory)
-            seg_cfg = dict(self.cfg.get("segmentation", {}) or {})
+            seg_cfg = dict(seg_cfg_runtime)
             seg_results_root = os.path.join(test_dir, "segmentation")
             os.makedirs(seg_results_root, exist_ok=True)
             seg_train_root = os.path.join(train_root, "segmentation")
@@ -2321,15 +2928,60 @@ class PipelineRunner:
                     except Exception:
                         return
 
-                def _roi_trace_fallback_stats(roi_trace_path: str) -> Optional[Dict[str, float]]:
+                def _roi_trace_fallback_stats(
+                    roi_trace_path: str,
+                    frame_indices: Optional[Sequence[int]] = None,
+                ) -> Optional[Dict[str, float]]:
                     try:
                         if not os.path.exists(roi_trace_path):
                             return None
                         with open(roi_trace_path, "r", encoding="utf-8") as f:
                             trace = json.load(f) or {}
-                        return compute_roi_fallback_stats_from_trace(trace)
+                        return compute_roi_fallback_stats_from_trace(trace, frame_indices=frame_indices)
                     except Exception:
                         return None
+
+                def _gt_detection_eval_frame_indices(gt_payload: Dict[str, Any]) -> List[int]:
+                    frames = (gt_payload or {}).get("frames", {}) or {}
+                    out: List[int] = []
+                    if not isinstance(frames, dict):
+                        return out
+                    for fi_raw, boxes in frames.items():
+                        try:
+                            fi = int(fi_raw)
+                        except Exception:
+                            continue
+                        if boxes:
+                            out.append(fi)
+                    return sorted(set(out))
+
+                def _scoped_roi_fallback_stats(
+                    eval_stats: Optional[Dict[str, float]],
+                    all_stats: Optional[Dict[str, float]],
+                ) -> Optional[Dict[str, float]]:
+                    scoped: Dict[str, float] = {}
+                    if isinstance(eval_stats, dict):
+                        eval_total = float(eval_stats.get("roi_total_frames", 0.0))
+                        eval_fallback = float(eval_stats.get("roi_fallback_frames", 0.0))
+                        eval_rate = float(eval_stats.get("roi_fallback_rate", 0.0))
+                        scoped.update({
+                            "roi_total_frames": eval_total,
+                            "roi_fallback_frames": eval_fallback,
+                            "roi_fallback_rate": eval_rate,
+                            "roi_eval_total_frames": eval_total,
+                            "roi_eval_fallback_frames": eval_fallback,
+                            "roi_eval_fallback_rate": eval_rate,
+                        })
+                    if isinstance(all_stats, dict):
+                        all_total = float(all_stats.get("roi_total_frames", 0.0))
+                        all_fallback = float(all_stats.get("roi_fallback_frames", 0.0))
+                        all_rate = float(all_stats.get("roi_fallback_rate", 0.0))
+                        scoped.update({
+                            "roi_all_total_frames": all_total,
+                            "roi_all_fallback_frames": all_fallback,
+                            "roi_all_fallback_rate": all_rate,
+                        })
+                    return scoped or None
 
                 def _bbox_iou_eval(a: Sequence[float], b: Sequence[float]) -> float:
                     try:
@@ -2660,9 +3312,11 @@ class PipelineRunner:
                                         data[model_label] = model_metrics
                                         with open(det_vid_summary, "w", encoding="utf-8") as f:
                                             json.dump(data, f, ensure_ascii=False, indent=2)
-                        # Dataset-level summary.json
+                        # Dataset-level summary.json. Only update this with an
+                        # already aggregated dataset statistic; per-video stats
+                        # are written exclusively to the per-video summary.
                         det_ds_summary = os.path.join(detection_test_dir, "metrics", "summary.json")
-                        if os.path.exists(det_ds_summary):
+                        if not vid_key and os.path.exists(det_ds_summary):
                             try:
                                 with open(det_ds_summary, "r", encoding="utf-8") as f:
                                     ds = json.load(f) or {}
@@ -2678,41 +3332,331 @@ class PipelineRunner:
                     except Exception:
                         return
 
+                seg_cache_cfg = self.cfg.get("inference_cache", {})
+                if not isinstance(seg_cache_cfg, dict):
+                    seg_cache_cfg = {}
+                seg_infer_cache_enabled = bool(seg_cache_cfg.get("segmentation", seg_cache_cfg.get("enabled", True)))
+
+                def _seg_preproc_desc(preprocs_seq: Sequence[Any]) -> List[str]:
+                    return [type(p).__name__ for p in (preprocs_seq or [])]
+
+                def _seg_inference_config_signature(raw_cfg: Dict[str, Any]) -> Dict[str, Any]:
+                    cfg = dict(raw_cfg or {})
+                    model_cfg = cfg.get("model", {}) if isinstance(cfg.get("model"), dict) else {}
+                    keys = (
+                        "padding_inference",
+                        "threshold",
+                        "target_size",
+                        "input_size",
+                        "detection_conf_threshold",
+                        "missing_roi_interpolation",
+                        "device",
+                    )
+                    return {
+                        "model": model_cfg,
+                        **{key: cfg.get(key) for key in keys if key in cfg},
+                    }
+
+                def _rounded_prediction_rows_for_seg_cache(
+                    predictions: Sequence[FramePrediction],
+                ) -> List[Dict[str, Any]]:
+                    rows: List[Dict[str, Any]] = []
+
+                    def _round_or_none(value: Any) -> Optional[float]:
+                        if value is None:
+                            return None
+                        try:
+                            num = float(value)
+                        except Exception:
+                            return None
+                        if not math.isfinite(num):
+                            return None
+                        return round(num, 4)
+
+                    for pred in sorted(predictions or [], key=lambda p: int(getattr(p, "frame_index", -1))):
+                        try:
+                            bbox = [round(float(v), 4) for v in getattr(pred, "bbox", (0.0, 0.0, 0.0, 0.0))]
+                        except Exception:
+                            bbox = [0.0, 0.0, 0.0, 0.0]
+                        rows.append(
+                            {
+                                "frame_index": int(getattr(pred, "frame_index", -1)),
+                                "bbox": bbox,
+                                "score": _round_or_none(getattr(pred, "score", None)),
+                                "confidence": _round_or_none(getattr(pred, "confidence", None)),
+                                "fallback": bool(getattr(pred, "is_fallback", False)),
+                                "bbox_source": str(getattr(pred, "bbox_source", "detector") or "detector"),
+                            }
+                        )
+                    return rows
+
+                def _segmentation_inference_cache_key(
+                    *,
+                    det_model_name: str,
+                    video_path: str,
+                    predictions: Sequence[FramePrediction],
+                ) -> str:
+                    pred_rows = _rounded_prediction_rows_for_seg_cache(predictions)
+                    payload = {
+                        "schema": 2,
+                        "stage": "segmentation_inference",
+                        "seg_model": str(seg_model_name),
+                        "det_model": str(det_model_name),
+                        "video": self._path_fingerprint(video_path),
+                        "checkpoint": self._path_fingerprint(getattr(seg_workflow, "best_checkpoint", None)),
+                        "seg_config": _seg_inference_config_signature(seg_cfg),
+                        "preproc_scheme": str(scheme),
+                        "global_preprocs": _seg_preproc_desc(getattr(seg_workflow, "preprocs", [])),
+                        "roi_preprocs": _seg_preproc_desc(getattr(seg_workflow, "roi_preprocs", [])),
+                        "prediction_hash": self._stable_hash_payload(pred_rows),
+                    }
+                    return self._stable_hash_payload(payload)
+
+                def _segmentation_raw_accum_from_dir(output_dir: str) -> Dict[str, List[float]]:
+                    accum: Dict[str, List[float]] = {"dice": [], "iou": [], "centroid": [], "fps": []}
+                    per_frame = _read_json_file(os.path.join(output_dir, "metrics_per_frame.json"))
+                    if isinstance(per_frame, dict):
+                        for row in per_frame.values():
+                            if not isinstance(row, dict):
+                                continue
+                            for key in ("dice", "iou", "centroid"):
+                                val = row.get(key)
+                                if val is None:
+                                    continue
+                                try:
+                                    accum.setdefault(key, []).append(float(val))
+                                except Exception:
+                                    pass
+                    metrics = _read_json_file(os.path.join(output_dir, "metrics.json"))
+                    if isinstance(metrics, dict) and metrics.get("fps") is not None:
+                        try:
+                            accum.setdefault("fps", []).append(float(metrics["fps"]))
+                        except Exception:
+                            pass
+                    return accum
+
+                def _attach_cached_segmentation(output_dir: str, predictions: Sequence[FramePrediction]) -> bool:
+                    trace = _read_json_file(os.path.join(output_dir, "roi_trace.json"))
+                    if not isinstance(trace, dict):
+                        return False
+                    per_frame_metrics = _read_json_file(os.path.join(output_dir, "metrics_per_frame.json"))
+                    if not isinstance(per_frame_metrics, dict):
+                        per_frame_metrics = {}
+                    by_frame: Dict[int, List[FramePrediction]] = {}
+                    for pred in predictions or []:
+                        try:
+                            by_frame.setdefault(int(pred.frame_index), []).append(pred)
+                        except Exception:
+                            continue
+                    if not by_frame:
+                        return False
+                    try:
+                        import cv2  # type: ignore
+                        import numpy as np  # type: ignore
+                    except Exception:
+                        return False
+                    attached = False
+                    for frame_idx, frame_preds in by_frame.items():
+                        row = trace.get(str(frame_idx))
+                        if not isinstance(row, dict):
+                            continue
+                        mask_path = os.path.join(output_dir, f"frame_{frame_idx:06d}.png")
+                        if not os.path.exists(mask_path):
+                            continue
+                        mask = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+                        if mask is None:
+                            continue
+                        stats = compute_mask_stats((mask > 0).astype(np.uint8) * 255)
+                        roi_bbox = None
+                        raw_roi_bbox = row.get("roi_bbox")
+                        if isinstance(raw_roi_bbox, (list, tuple)) and len(raw_roi_bbox) == 4:
+                            try:
+                                roi_bbox = tuple(float(v) for v in raw_roi_bbox)
+                            except Exception:
+                                roi_bbox = None
+                        metric_row = per_frame_metrics.get(str(frame_idx), {})
+                        centroid_error = None
+                        if isinstance(metric_row, dict) and metric_row.get("centroid") is not None:
+                            try:
+                                centroid_error = float(metric_row["centroid"])
+                            except Exception:
+                                centroid_error = None
+                        seg = SegmentationData(
+                            mask_path=mask_path,
+                            stats=stats,
+                            roi_bbox=roi_bbox,  # type: ignore[arg-type]
+                            centroid_error_px=centroid_error,
+                        )
+                        for pred in frame_preds:
+                            pred.segmentation = seg
+                            if isinstance(row.get("bbox"), (list, tuple)) and len(row["bbox"]) == 4:
+                                try:
+                                    pred.bbox = tuple(float(v) for v in row["bbox"])  # type: ignore[assignment]
+                                except Exception:
+                                    pass
+                            try:
+                                pred.bbox_source = str(row.get("bbox_source", getattr(pred, "bbox_source", "detector")) or "detector")
+                            except Exception:
+                                pass
+                            try:
+                                pred.is_fallback = bool(row.get("is_fallback", getattr(pred, "is_fallback", False)))
+                            except Exception:
+                                pass
+                        attached = True
+                    return attached
+
+                def _predict_dataset_with_segmentation_cache(
+                    *,
+                    det_model_name: str,
+                    preds_by_video: Dict[str, List[FramePrediction]],
+                    output_root: str,
+                ) -> Dict[str, Any]:
+                    cached_metrics: Dict[str, Dict[str, Any]] = {}
+                    uncached: Dict[str, List[FramePrediction]] = {}
+                    cache_dirs_by_video: Dict[str, str] = {}
+
+                    for video_path, preds in preds_by_video.items():
+                        out_dir_video = _build_prediction_output_dir(output_root, video_path)
+                        cache_key = _segmentation_inference_cache_key(
+                            det_model_name=det_model_name,
+                            video_path=video_path,
+                            predictions=preds,
+                        )
+                        cache_dir = self._inference_cache_dir("segmentation", cache_key)
+                        cache_dirs_by_video[video_path] = cache_dir
+                        miss_reason = ""
+                        if not seg_infer_cache_enabled:
+                            miss_reason = "disabled"
+                        elif not os.path.exists(os.path.join(cache_dir, "metrics.json")):
+                            miss_reason = "missing metrics.json"
+                        elif not os.path.exists(os.path.join(cache_dir, "roi_trace.json")):
+                            miss_reason = "missing roi_trace.json"
+                        if (
+                            seg_infer_cache_enabled
+                            and os.path.exists(os.path.join(cache_dir, "metrics.json"))
+                            and os.path.exists(os.path.join(cache_dir, "roi_trace.json"))
+                            and self._copy_tree_contents(cache_dir, out_dir_video)
+                            and _attach_cached_segmentation(out_dir_video, preds)
+                        ):
+                            metrics = _read_json_file(os.path.join(out_dir_video, "metrics.json"))
+                            cached_metrics[video_path] = metrics if isinstance(metrics, dict) else {}
+                            self._log(
+                                f"[SegInferCache] Hit | seg_model={seg_model_name} det_model={det_model_name} "
+                                f"video={os.path.basename(video_path)}",
+                                to_console=(tqdm is None),
+                            )
+                        else:
+                            if seg_infer_cache_enabled and not miss_reason:
+                                miss_reason = "copy/attach failed"
+                            self._log(
+                                f"[SegInferCache] Miss | reason={miss_reason or 'unknown'} "
+                                f"key={cache_key[:12]} seg_model={seg_model_name} det_model={det_model_name} "
+                                f"video={os.path.basename(video_path)}",
+                                to_console=False,
+                            )
+                            uncached[video_path] = preds
+
+                    if uncached:
+                        seg_workflow.predict_dataset(
+                            uncached,
+                            output_root,
+                            gt_annotations=test_annotations,
+                            viz_settings=seg_viz_cfg,
+                        )
+                        if seg_infer_cache_enabled:
+                            for video_path, preds in uncached.items():
+                                out_dir_video = _build_prediction_output_dir(output_root, video_path)
+                                if _attach_cached_segmentation(out_dir_video, preds):
+                                    cache_dir = cache_dirs_by_video.get(video_path)
+                                    if cache_dir:
+                                        try:
+                                            if os.path.exists(cache_dir):
+                                                shutil.rmtree(cache_dir)
+                                            os.makedirs(os.path.dirname(cache_dir), exist_ok=True)
+                                            shutil.copytree(out_dir_video, cache_dir)
+                                            manifest = {
+                                                "schema": 2,
+                                                "cached_at": datetime.utcnow().isoformat() + "Z",
+                                                "seg_model": str(seg_model_name),
+                                                "det_model": str(det_model_name),
+                                                "video": os.path.abspath(video_path),
+                                                "cache_key": os.path.basename(cache_dir),
+                                            }
+                                            with open(os.path.join(cache_dir, "cache_manifest.json"), "w", encoding="utf-8") as f:
+                                                json.dump(manifest, f, ensure_ascii=False, indent=2)
+                                        except Exception:
+                                            pass
+
+                    metrics_by_video: Dict[str, Dict[str, Any]] = {}
+                    dataset_accum: Dict[str, List[float]] = {"dice": [], "iou": [], "centroid": [], "fps": []}
+                    for video_path in preds_by_video.keys():
+                        out_dir_video = _build_prediction_output_dir(output_root, video_path)
+                        metrics = _read_json_file(os.path.join(out_dir_video, "metrics.json"))
+                        metrics_by_video[video_path] = metrics if isinstance(metrics, dict) else cached_metrics.get(video_path, {})
+                        raw_accum = _segmentation_raw_accum_from_dir(out_dir_video)
+                        for key, values in raw_accum.items():
+                            if values:
+                                dataset_accum.setdefault(key, []).extend(values)
+
+                    summary = summarise_segmentation_metrics(dataset_accum)
+                    return {"summary": summary, "videos": metrics_by_video}
+
                 for model_name, preds_by_video in test_predictions.items():
                     out_dir_model = os.path.join(predictions_root, model_name)
                     os.makedirs(out_dir_model, exist_ok=True)
-                    metrics_payload = seg_workflow.predict_dataset(
-                        preds_by_video,
-                        out_dir_model,
-                        gt_annotations=test_annotations,
-                        viz_settings=seg_viz_cfg,
+                    metrics_payload = _predict_dataset_with_segmentation_cache(
+                        det_model_name=str(model_name),
+                        preds_by_video=preds_by_video,
+                        output_root=out_dir_model,
                     )
 
                     # Compute ROI fallback rate per video from roi_trace.json and inject into detection metrics.
                     # Also aggregate across dataset using total frames as denominator (micro-average).
-                    roi_total_sum = 0.0
-                    roi_fallback_sum = 0.0
+                    roi_eval_total_sum = 0.0
+                    roi_eval_fallback_sum = 0.0
+                    roi_all_total_sum = 0.0
+                    roi_all_fallback_sum = 0.0
                     try:
                         for vp in preds_by_video.keys():
                             _subj_id_seg = os.path.basename(os.path.dirname(vp))
                             vid_stem = os.path.splitext(os.path.basename(vp))[0]
                             roi_trace_path = os.path.join(out_dir_model, _subj_id_seg, vid_stem, "roi_trace.json")
-                            stats = _roi_trace_fallback_stats(roi_trace_path)
+                            gt_payload = test_annotations.get(vp, {}) or {}
+                            eval_frame_indices = _gt_detection_eval_frame_indices(gt_payload)
+                            eval_stats = _roi_trace_fallback_stats(
+                                roi_trace_path,
+                                frame_indices=eval_frame_indices or None,
+                            )
+                            all_stats = _roi_trace_fallback_stats(roi_trace_path)
+                            stats = _scoped_roi_fallback_stats(eval_stats, all_stats)
                             if not stats:
                                 continue
-                            roi_total_sum += float(stats.get("roi_total_frames", 0.0))
-                            roi_fallback_sum += float(stats.get("roi_fallback_frames", 0.0))
+                            roi_eval_total_sum += float(stats.get("roi_eval_total_frames", 0.0))
+                            roi_eval_fallback_sum += float(stats.get("roi_eval_fallback_frames", 0.0))
+                            roi_all_total_sum += float(stats.get("roi_all_total_frames", 0.0))
+                            roi_all_fallback_sum += float(stats.get("roi_all_fallback_frames", 0.0))
                             vid_key = os.path.join(_subj_id_seg, vid_stem)
                             _inject_roi_fallback_metrics_into_detection(str(model_name), vid_key, stats)
                     except Exception:
                         pass
-                    if roi_total_sum > 0.0:
-                        ds_rate = float(roi_fallback_sum) / float(roi_total_sum)
-                        ds_stats = {
-                            "roi_total_frames": float(roi_total_sum),
-                            "roi_fallback_frames": float(roi_fallback_sum),
-                            "roi_fallback_rate": float(ds_rate),
-                        }
+                    if roi_eval_total_sum > 0.0 or roi_all_total_sum > 0.0:
+                        ds_stats: Dict[str, float] = {}
+                        if roi_eval_total_sum > 0.0:
+                            ds_eval_rate = float(roi_eval_fallback_sum) / float(roi_eval_total_sum)
+                            ds_stats.update({
+                                "roi_total_frames": float(roi_eval_total_sum),
+                                "roi_fallback_frames": float(roi_eval_fallback_sum),
+                                "roi_fallback_rate": float(ds_eval_rate),
+                                "roi_eval_total_frames": float(roi_eval_total_sum),
+                                "roi_eval_fallback_frames": float(roi_eval_fallback_sum),
+                                "roi_eval_fallback_rate": float(ds_eval_rate),
+                            })
+                        if roi_all_total_sum > 0.0:
+                            ds_stats.update({
+                                "roi_all_total_frames": float(roi_all_total_sum),
+                                "roi_all_fallback_frames": float(roi_all_fallback_sum),
+                                "roi_all_fallback_rate": float(roi_all_fallback_sum) / float(roi_all_total_sum),
+                            })
                         _inject_roi_fallback_metrics_into_detection(str(model_name), "", ds_stats)
                         try:
                             test_stage = stage_metrics_collector.get("test", {}).get("summary")
@@ -2805,6 +3749,16 @@ class PipelineRunner:
                     stage_entry.setdefault("artifacts", {})["summary_path"] = seg_summary_path
                     stage_entry.setdefault("artifacts", {})["predictions_root"] = predictions_root
                 _dump_meta()
+                _seg_release = self._cleanup_experiment_runtime(
+                    objects=[seg_workflow],
+                    clear_global_caches=False,
+                )
+                if _seg_release.get("released_objects"):
+                    self._log(
+                        "[Runtime] Released segmentation model after segmentation_infer "
+                        f"(cuda_flushed={_seg_release['cuda_flushed']})",
+                        to_console=False,
+                    )
 
             clf_cfg = self.cfg.get("classification", {}) or {}
             clf_enabled = bool(clf_cfg.get("enabled", True))
@@ -2826,19 +3780,6 @@ class PipelineRunner:
                         except Exception:
                             pass
                         _clf_seg_model_hint = getattr(seg_workflow, "model_name", "unknown")
-                        _clf_sig = _classification_signature(
-                            clf_cfg, _clf_train_paths, _clf_seg_model_hint, subject, fold_idx,
-                        )
-                        _clf_sig_key = _clf_sig["key"]
-                        _clf_model_key = (
-                            f"{(clf_cfg.get('feature_extractor') or {}).get('name', 'fe')}"
-                            f"_{(clf_cfg.get('classifier') or {}).get('name', 'clf')}"
-                        )
-                        _clf_cached_entry = (_clf_disk_cache.get(_clf_sig_key) or {}).get(_clf_model_key)
-                        _clf_cached_ckpt: Optional[str] = (
-                            _clf_cached_entry.get("checkpoint")
-                            if isinstance(_clf_cached_entry, dict) else None
-                        )
                         _runtime_preproc_steps: List[Dict[str, Any]] = []
                         for _step in exp.get("pipeline", []) or []:
                             if not isinstance(_step, dict):
@@ -2851,18 +3792,108 @@ class PipelineRunner:
                                     "params": _step.get("params", {}),
                                 }
                             )
+                        _runtime_preprocessing = {
+                            "scheme": scheme,
+                            "preproc_steps": _runtime_preproc_steps,
+                        }
+                        _split_name = split_method_name
+                        _clf_sig = _classification_signature(
+                            clf_cfg,
+                            _clf_train_paths,
+                            _clf_seg_model_hint,
+                            subject,
+                            fold_idx,
+                            runtime_preprocessing=_runtime_preprocessing,
+                            split_name=_split_name,
+                            schema_version=2,
+                        )
+                        _clf_sig_key = _clf_sig["key"]
+                        _clf_model_key = (
+                            f"{(clf_cfg.get('feature_extractor') or {}).get('name', 'fe')}"
+                            f"_{(clf_cfg.get('classifier') or {}).get('name', 'clf')}"
+                        )
+                        _clf_cached_entry = (_clf_disk_cache.get(_clf_sig_key) or {}).get(_clf_model_key)
+                        _clf_cache_legacy = False
+                        if not isinstance(_clf_cached_entry, dict):
+                            _clf_legacy_sig = _classification_signature(
+                                clf_cfg,
+                                _clf_train_paths,
+                                _clf_seg_model_hint,
+                                subject,
+                                fold_idx,
+                                schema_version=1,
+                            )
+                            _legacy_entry = (_clf_disk_cache.get(_clf_legacy_sig["key"]) or {}).get(_clf_model_key)
+                            if isinstance(_legacy_entry, dict):
+                                _clf_cached_entry = _legacy_entry
+                                _clf_cache_legacy = True
+                                self._log(
+                                    "[ClfCache] Legacy classifier cache hit; using classifier.pkl only. "
+                                    "A refreshed full-cache entry will be saved for future runs.",
+                                    to_console=(tqdm is None),
+                                )
+                        _clf_cached_ckpt: Optional[str] = (
+                            _clf_cached_entry.get("checkpoint")
+                            if isinstance(_clf_cached_entry, dict) else None
+                        )
+                        _clf_cached_fe_state: Optional[str] = None
+                        _clf_cached_summary: Optional[str] = None
+                        _clf_cached_artefacts: Optional[str] = None
+                        _clf_cached_feature_cfg: Optional[Dict[str, Any]] = None
+                        if isinstance(_clf_cached_entry, dict) and not _clf_cache_legacy:
+                            _clf_cached_fe_state = _clf_cached_entry.get("feature_extractor_state")
+                            _clf_cached_summary = _clf_cached_entry.get("summary")
+                            _clf_cached_artefacts = _clf_cached_entry.get("artefacts")
+                            if _clf_cached_ckpt:
+                                _clf_cached_dir = os.path.dirname(_clf_cached_ckpt)
+                                if not _clf_cached_fe_state:
+                                    _candidate = os.path.join(_clf_cached_dir, "feature_extractor_state.pkl")
+                                    if os.path.exists(_candidate):
+                                        _clf_cached_fe_state = _candidate
+                                if not _clf_cached_summary:
+                                    _candidate = os.path.join(_clf_cached_dir, "summary.json")
+                                    if os.path.exists(_candidate):
+                                        _clf_cached_summary = _candidate
+                                if not _clf_cached_artefacts:
+                                    _candidate = os.path.join(_clf_cached_dir, "artefacts.json")
+                                    if os.path.exists(_candidate):
+                                        _clf_cached_artefacts = _candidate
+                            _cached_art = _read_json_file(_clf_cached_artefacts) if _clf_cached_artefacts else None
+                            if isinstance(_cached_art, dict) and isinstance(_cached_art.get("feature_extractor_config"), dict):
+                                _clf_cached_feature_cfg = _cached_art.get("feature_extractor_config")
+                        stage_entry["cache"] = {
+                            "signature": _clf_sig_key,
+                            "model_key": _clf_model_key,
+                            "legacy_hit": bool(_clf_cache_legacy),
+                            "classifier_hit": bool(_clf_cached_ckpt and os.path.exists(_clf_cached_ckpt)),
+                            "full_cache_ready": bool(
+                                (not _clf_cache_legacy)
+                                and _clf_cached_ckpt
+                                and os.path.exists(_clf_cached_ckpt)
+                                and _clf_cached_fe_state
+                                and os.path.exists(_clf_cached_fe_state)
+                                and isinstance(_clf_cached_feature_cfg, dict)
+                            ),
+                        }
+                        if stage_entry["cache"]["full_cache_ready"]:
+                            self._log(
+                                f"[ClfCache] Full cache ready | model_key={_clf_model_key} | sig={_clf_sig_key[:16]}...",
+                                to_console=(tqdm is None),
+                            )
+                        elif stage_entry["cache"]["classifier_hit"]:
+                            self._log(
+                                f"[ClfCache] Classifier-only cache hit | model_key={_clf_model_key} | sig={_clf_sig_key[:16]}...",
+                                to_console=(tqdm is None),
+                            )
                         _clf_cfg_runtime = copy.deepcopy(clf_cfg)
                         _fold_test_subjects = _dataset_subjects(test_ds)
                         _clf_cfg_runtime["runtime_context"] = {
-                            "split_method": "loso" if loso_enabled else method,
+                            "split_method": _split_name,
                             "loso_subject": subject,
                             "loso_test_subjects": _fold_test_subjects,
                             "fold": fold_idx + 1,
                         }
-                        _clf_cfg_runtime["runtime_preprocessing"] = {
-                            "scheme": scheme,
-                            "preproc_steps": _runtime_preproc_steps,
-                        }
+                        _clf_cfg_runtime["runtime_preprocessing"] = _runtime_preprocessing
                         _clf_result = run_subject_classification(
                             _clf_cfg_runtime,
                             self.dataset_root,
@@ -2870,23 +3901,48 @@ class PipelineRunner:
                             test_predictions,
                             out_dir,
                             self._log,
-                            split_method=("loso" if loso_enabled else method),
+                            split_method=_split_name,
                             cached_classifier_path=_clf_cached_ckpt,
+                            cached_feature_extractor_state_path=_clf_cached_fe_state,
+                            cached_classification_summary_path=_clf_cached_summary,
+                            cached_classification_artefacts_path=_clf_cached_artefacts,
+                            cached_feature_extractor_config=_clf_cached_feature_cfg,
                         )
                         if isinstance(_clf_result, dict):
                             stage_entry["metrics"] = _clf_result
                         # Save newly produced classifier to cache
                         _clf_produced_pkl = os.path.join(out_dir, "classification", "classifier.pkl")
                         if os.path.exists(_clf_produced_pkl):
-                            _clf_cache_entry: Dict[str, str] = {
+                            _clf_dir = os.path.dirname(_clf_produced_pkl)
+                            _clf_summary_path = os.path.join(_clf_dir, "summary.json")
+                            _clf_artefacts_path = os.path.join(_clf_dir, "artefacts.json")
+                            _clf_fe_state_path = os.path.join(_clf_dir, "feature_extractor_state.pkl")
+                            _clf_cache_entry: Dict[str, Any] = {
                                 "checkpoint": _clf_produced_pkl,
                                 "model_key": _clf_model_key,
+                                "signature": _clf_sig.get("payload"),
+                                "cached_at": datetime.utcnow().isoformat() + "Z",
                             }
+                            if os.path.exists(_clf_summary_path):
+                                _clf_cache_entry["summary"] = _clf_summary_path
+                            if os.path.exists(_clf_artefacts_path):
+                                _clf_cache_entry["artefacts"] = _clf_artefacts_path
+                            if os.path.exists(_clf_fe_state_path):
+                                _clf_cache_entry["feature_extractor_state"] = _clf_fe_state_path
+                            _artefacts_payload = _read_json_file(_clf_artefacts_path)
+                            if isinstance(_artefacts_payload, dict) and isinstance(
+                                _artefacts_payload.get("feature_extractor_config"), dict
+                            ):
+                                _clf_cache_entry["has_feature_extractor_config"] = True
                             self._save_to_stage_cache(
                                 self._persistent_clf_cache_file, _clf_sig_key, _clf_model_key,
                                 _clf_cache_entry,
                             )
-                            self._log(f"[ClfCache] Saved classifier to persistent cache: {_clf_produced_pkl}")
+                            self._log(
+                                "[ClfCache] Saved full classifier cache: "
+                                f"classifier={_clf_produced_pkl}, "
+                                f"feature_state={_clf_cache_entry.get('feature_extractor_state')}"
+                            )
                             _clf_disk_cache.setdefault(_clf_sig_key, {})[_clf_model_key] = _clf_cache_entry
                     except Exception as _e_cls:
                         stage_entry["status"] = "failed"
@@ -2937,20 +3993,41 @@ class PipelineRunner:
                         metrics_section["classification"] = json.load(f)
                 except Exception:
                     pass
-                if loso_enabled:
-                    loso_clf_out_dirs.setdefault(exp_name, []).append(out_dir)
+                if outer_cv_enabled:
+                    _exp_fold_dirs = loso_clf_out_dirs.setdefault(exp_name, [])
+                    _exp_fold_dirs.append(out_dir)
 
             meta["runtime"]["finished_at"] = datetime.utcnow().isoformat() + "Z"
             meta["runtime"]["duration_sec"] = max(0.0, time.perf_counter() - experiment_start)
             meta["runtime"]["stages"] = len(stage_records)
             _dump_meta()
-
-        if loso_enabled and loso_clf_out_dirs:
-            self._log(
-                "[Classification] Applying pooled LOSO rev_opt decision across completed folds.",
-                to_console=True,
+            _exp_cleanup = self._cleanup_experiment_runtime(
+                objects=[seg_workflow] + [model for _, model in models] + [model for _, model in final_models],
+                collections=[
+                    models,
+                    final_models,
+                    test_predictions,
+                    raw_test_predictions,
+                    test_annotations,
+                    seg_metrics_by_model,
+                    stage_metrics_collector,
+                    preprocs,
+                    preprocs_roi,
+                ],
+                clear_global_caches=True,
             )
+            self._log(
+                "[Runtime] Experiment cleanup finished "
+                f"(released_objects={_exp_cleanup['released_objects']}, "
+                f"cleared_collections={_exp_cleanup['cleared_collections']}, "
+                f"caches={_exp_cleanup['caches']}, cuda_flushed={_exp_cleanup['cuda_flushed']})",
+                to_console=False,
+            )
+
+        if outer_cv_enabled and loso_clf_out_dirs:
             for _exp_name, _fold_dirs in loso_clf_out_dirs.items():
                 if not _fold_dirs:
                     continue
                 _apply_loso_pooled_rev_opt(_exp_name, _fold_dirs)
+
+            _run_all_deferred_fi_after_schedule(loso_clf_out_dirs)

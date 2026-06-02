@@ -83,7 +83,7 @@ def _build_cache_identity(cfg: TexturePretrainConfig) -> Dict[str, Any]:
     train_manifest = Path(str(cfg.train_manifest)).resolve()
     val_manifest = Path(str(cfg.val_manifest)).resolve() if cfg.val_manifest else None
     identity: Dict[str, Any] = {
-        "schema": "texture_pretrain_cache_v1",
+        "schema": "texture_pretrain_cache_v2",
         "backbone": str(cfg.backbone),
         "num_classes": int(cfg.num_classes),
         "embedding_dim": int(cfg.embedding_dim),
@@ -91,6 +91,7 @@ def _build_cache_identity(cfg: TexturePretrainConfig) -> Dict[str, Any]:
         "head_type": str(cfg.head_type),
         "hidden_dim": int(cfg.hidden_dim),
         "dropout": float(cfg.dropout),
+        "save_backbone_only": bool(cfg.save_backbone_only),
         "pretrained_imagenet": bool(cfg.pretrained_imagenet),
         "train_manifest_sha256": _sha256_file(train_manifest),
         "val_manifest_sha256": _sha256_file(val_manifest) if val_manifest else None,
@@ -101,6 +102,16 @@ def _build_cache_identity(cfg: TexturePretrainConfig) -> Dict[str, Any]:
 def _build_cache_key(identity: Dict[str, Any]) -> str:
     packed = json.dumps(identity, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(packed.encode("utf-8")).hexdigest()[:24]
+
+
+def _checkpoint_has_head_state(path: Path) -> bool:
+    if torch is None or not path.exists():
+        return False
+    try:
+        payload = torch.load(str(path), map_location="cpu")
+    except Exception:
+        return False
+    return isinstance(payload, dict) and isinstance(payload.get("head_state_dict"), dict) and bool(payload.get("head_state_dict"))
 
 
 def _resolve_last_ckpt_path(save_path: Path) -> Path:
@@ -173,25 +184,31 @@ def run_from_config(config_path: str) -> Dict[str, Any]:
 
             saved_identity = meta_payload.get("identity") if isinstance(meta_payload, dict) else None
             if isinstance(saved_identity, dict) and saved_identity == identity:
-                save_path = Path(str(cfg.save_path)).resolve()
-                save_path.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(cache_ckpt, save_path)
-                last_path = _resolve_last_ckpt_path(save_path)
-                shutil.copy2(cache_ckpt, last_path)
+                if (not bool(cfg.save_backbone_only)) and not _checkpoint_has_head_state(cache_ckpt):
+                    logging.getLogger(__name__).info(
+                        "Texture pretrain cache entry lacks head_state_dict; retraining: key=%s",
+                        cache_key,
+                    )
+                else:
+                    save_path = Path(str(cfg.save_path)).resolve()
+                    save_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(cache_ckpt, save_path)
+                    last_path = _resolve_last_ckpt_path(save_path)
+                    shutil.copy2(cache_ckpt, last_path)
 
-                logging.getLogger(__name__).info(
-                    "Texture pretrain cache hit: key=%s, ckpt=%s",
-                    cache_key,
-                    cache_ckpt,
-                )
-                return {
-                    "cached": True,
-                    "cache_key": cache_key,
-                    "best_ckpt": str(save_path),
-                    "last_ckpt": str(last_path),
-                    "cache_ckpt": str(cache_ckpt),
-                    "identity": identity,
-                }
+                    logging.getLogger(__name__).info(
+                        "Texture pretrain cache hit: key=%s, ckpt=%s",
+                        cache_key,
+                        cache_ckpt,
+                    )
+                    return {
+                        "cached": True,
+                        "cache_key": cache_key,
+                        "best_ckpt": str(save_path),
+                        "last_ckpt": str(last_path),
+                        "cache_ckpt": str(cache_ckpt),
+                        "identity": identity,
+                    }
 
     train_samples = load_roi_manifest(str(cfg.train_manifest))
     val_samples = load_roi_manifest(str(cfg.val_manifest)) if cfg.val_manifest else None

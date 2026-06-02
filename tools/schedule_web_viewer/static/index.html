@@ -8,381 +8,352 @@
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   </head>
   <body>
-    <header>
-      <div>
-        <h1>Schedule Results Viewer</h1>
-        <p id="root-path"></p>
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">SR</div>
+        <div>
+          <h1>Schedule Results</h1>
+          <p id="root-path"></p>
+        </div>
       </div>
       <div class="actions">
-        <button id="refresh-btn">重新整理索引</button>
-        <button id="force-refresh-btn" class="ghost-button">強制刷新</button>
+        <button id="refresh-btn" type="button">Refresh</button>
+        <button id="force-refresh-btn" type="button" class="ghost-button">Force refresh</button>
       </div>
     </header>
+
     <div class="layout">
-      <aside>
+      <aside class="sidebar">
         <div class="filter">
-          <input type="text" id="search" placeholder="搜尋實驗或模型…" />
+          <input type="search" id="search" placeholder="Search experiments" autocomplete="off" />
         </div>
+
         <div class="group-panel">
           <div class="panel-header">
-            <h3>排程／批次</h3>
+            <h3>Schedules</h3>
             <small id="group-count"></small>
           </div>
-          <ul id="group-list"></ul>
+          <ul id="group-list" class="nav-list"></ul>
         </div>
-        <div class="group-panel">
+
+        <div class="group-panel experiment-panel">
           <div class="panel-header">
-            <h3>實驗列表</h3>
+            <h3>Experiments</h3>
             <small id="experiment-count"></small>
           </div>
-          <ul id="experiment-list"></ul>
+          <ul id="experiment-list" class="nav-list"></ul>
         </div>
       </aside>
-      <main>
-        <section id="schedule-note-panel" class="hidden">
+
+      <main class="workspace">
+        <section id="schedule-note-panel" class="panel hidden">
           <div class="section-header">
             <div>
-              <h2 id="schedule-note-title">排程 Note</h2>
+              <h2 id="schedule-note-title">Schedule note</h2>
               <p id="schedule-note-path"></p>
             </div>
-            <div class="note-actions">
-              <span id="schedule-note-status" class="note-status"></span>
-            </div>
+            <span id="schedule-note-status" class="note-status"></span>
           </div>
-          <textarea id="schedule-note-input" rows="5" placeholder="在這裡記錄這個排程是做什麼的…"></textarea>
+          <textarea id="schedule-note-input" rows="4" placeholder="Add notes for this schedule"></textarea>
         </section>
-        <section id="welcome">
-          <h2>請從左側選擇一個實驗</h2>
-          <p>這個 Web UI 會自動讀取 schedule 中的 metadata、detection、segmentation 及 classification 指標、可視化結果。選擇實驗後即可查看詳細資訊。</p>
+
+        <section id="welcome" class="hero-panel">
+          <div>
+            <p class="eyebrow">Results dashboard</p>
+            <h2>Pick a schedule or experiment to inspect the pipeline.</h2>
+          </div>
         </section>
-        <section id="group-overview" class="hidden">
+
+        <section id="group-overview" class="panel hidden">
           <div class="section-header">
             <div>
-              <h2 id="group-title">批次比較</h2>
+              <p class="eyebrow">Overview</p>
+              <h2 id="group-title">Schedule comparison</h2>
               <p id="group-subtitle"></p>
             </div>
+            <div class="section-actions">
+              <button id="copy-overview-csv" class="ghost-button compact" type="button">Copy CSV</button>
+            </div>
           </div>
+          <div id="overview-highlights" class="overview-highlights"></div>
           <div class="compare-grid" id="compare-grid"></div>
-          <table id="compare-table"></table>
+          <div class="table-shell">
+            <table id="compare-table"></table>
+          </div>
           <div id="group-chart-controls" class="chart-controls hidden"></div>
-          <div id="group-chart-grid" class="group-chart-grid hidden">
-            <div>
+          <div id="group-chart-grid" class="chart-grid hidden">
+            <section class="chart-panel">
               <div class="chart-header">
-                <h3>Detection 指標比較</h3>
+                <h3>Detection</h3>
                 <div class="chart-actions">
-                  <button class="ghost-button" data-chart-key="groupDetectionChart" data-canvas-id="group-detection-chart" data-filename="group_detection">下載 PNG</button>
-                  <button class="ghost-button" data-export-chart="groupDetectionChart" data-export-format="csv">複製 CSV</button>
+                  <button class="ghost-button compact" data-chart-key="groupDetectionChart" data-canvas-id="group-detection-chart" data-filename="group_detection">PNG</button>
+                  <button class="ghost-button compact" data-export-chart="groupDetectionChart" data-export-format="csv">CSV</button>
                 </div>
               </div>
               <canvas id="group-detection-chart" height="240"></canvas>
-            </div>
-            <div>
+            </section>
+            <section class="chart-panel">
               <div class="chart-header">
-                <h3>Segmentation 指標比較</h3>
+                <h3>Segmentation</h3>
                 <div class="chart-actions">
-                  <button class="ghost-button" data-chart-key="groupSegmentationChart" data-canvas-id="group-segmentation-chart" data-filename="group_segmentation">下載 PNG</button>
-                  <button class="ghost-button" data-export-chart="groupSegmentationChart" data-export-format="csv">複製 CSV</button>
+                  <button class="ghost-button compact" data-chart-key="groupSegmentationChart" data-canvas-id="group-segmentation-chart" data-filename="group_segmentation">PNG</button>
+                  <button class="ghost-button compact" data-export-chart="groupSegmentationChart" data-export-format="csv">CSV</button>
                 </div>
               </div>
               <canvas id="group-segmentation-chart" height="240"></canvas>
-            </div>
-            <div>
+            </section>
+            <section class="chart-panel">
               <div class="chart-header">
-                <h3>Classification 指標比較</h3>
+                <h3>Classification</h3>
                 <div class="chart-actions">
-                  <button class="ghost-button" data-chart-key="groupClassificationChart" data-canvas-id="group-classification-chart" data-filename="group_classification">下載 PNG</button>
-                  <button class="ghost-button" data-export-chart="groupClassificationChart" data-export-format="csv">複製 CSV</button>
+                  <button class="ghost-button compact" data-chart-key="groupClassificationChart" data-canvas-id="group-classification-chart" data-filename="group_classification">PNG</button>
+                  <button class="ghost-button compact" data-export-chart="groupClassificationChart" data-export-format="csv">CSV</button>
                 </div>
               </div>
               <canvas id="group-classification-chart" height="240"></canvas>
-            </div>
+            </section>
           </div>
         </section>
-        <section id="experiment-details" class="hidden">
-          <div class="section-header">
-            <div>
-              <h2 id="exp-name"></h2>
-              <p id="exp-path"></p>
-              <div id="fold-controls" class="hidden"></div>
-            </div>
-          </div>
-          <div class="cards" id="metric-cards"></div>
 
-          <section id="loso-overview" class="hidden">
+        <section id="experiment-details" class="hidden">
+          <section class="panel detail-heading">
             <div class="section-header">
               <div>
-                <h3>LOSO 彙總（folds）</h3>
+                <p class="eyebrow">Experiment</p>
+                <h2 id="exp-name"></h2>
+                <p id="exp-path"></p>
+                <div id="fold-controls" class="hidden"></div>
+              </div>
+            </div>
+            <div class="cards" id="metric-cards"></div>
+          </section>
+
+          <section id="loso-overview" class="panel hidden">
+            <div class="section-header">
+              <div>
+                <p class="eyebrow">LOSO</p>
+                <h3>Fold overview</h3>
                 <p id="loso-subtitle"></p>
               </div>
             </div>
             <div id="loso-chart-controls" class="chart-controls hidden"></div>
-            <div class="group-chart-grid" id="loso-chart-grid">
-              <div>
+            <div id="loso-chart-grid" class="chart-grid">
+              <section class="chart-panel">
                 <div class="chart-header">
-                  <h3>Detection（fold 比較）</h3>
+                  <h3>Detection folds</h3>
                   <div class="chart-actions">
-                    <button class="ghost-button" data-chart-key="losoDetectionChart" data-canvas-id="loso-detection-chart" data-filename="loso_detection">下載 PNG</button>
-                    <button class="ghost-button" data-export-chart="losoDetectionChart" data-export-format="csv">複製 CSV</button>
+                    <button class="ghost-button compact" data-chart-key="losoDetectionChart" data-canvas-id="loso-detection-chart" data-filename="loso_detection">PNG</button>
+                    <button class="ghost-button compact" data-export-chart="losoDetectionChart" data-export-format="csv">CSV</button>
                   </div>
                 </div>
                 <canvas id="loso-detection-chart" height="240"></canvas>
-              </div>
-              <div>
+              </section>
+              <section class="chart-panel">
                 <div class="chart-header">
-                  <h3>Segmentation（fold 比較）</h3>
+                  <h3>Segmentation folds</h3>
                   <div class="chart-actions">
-                    <button class="ghost-button" data-chart-key="losoSegmentationChart" data-canvas-id="loso-segmentation-chart" data-filename="loso_segmentation">下載 PNG</button>
-                    <button class="ghost-button" data-export-chart="losoSegmentationChart" data-export-format="csv">複製 CSV</button>
+                    <button class="ghost-button compact" data-chart-key="losoSegmentationChart" data-canvas-id="loso-segmentation-chart" data-filename="loso_segmentation">PNG</button>
+                    <button class="ghost-button compact" data-export-chart="losoSegmentationChart" data-export-format="csv">CSV</button>
                   </div>
                 </div>
                 <canvas id="loso-segmentation-chart" height="240"></canvas>
-              </div>
-              <div>
+              </section>
+              <section class="chart-panel">
                 <div class="chart-header">
-                  <h3>Classification（fold 比較）</h3>
+                  <h3>Classification folds</h3>
                   <div class="chart-actions">
-                    <button class="ghost-button" data-chart-key="losoClassificationChart" data-canvas-id="loso-classification-chart" data-filename="loso_classification">下載 PNG</button>
-                    <button class="ghost-button" data-export-chart="losoClassificationChart" data-export-format="csv">複製 CSV</button>
+                    <button class="ghost-button compact" data-chart-key="losoClassificationChart" data-canvas-id="loso-classification-chart" data-filename="loso_classification">PNG</button>
+                    <button class="ghost-button compact" data-export-chart="losoClassificationChart" data-export-format="csv">CSV</button>
                   </div>
                 </div>
                 <canvas id="loso-classification-chart" height="240"></canvas>
-              </div>
+              </section>
             </div>
-            <table id="loso-fold-table"></table>
-            <p class="hint">提示：點選某個 fold 會載入該 fold 的 per-video / 可視化細節。</p>
+            <div class="table-shell">
+              <table id="loso-fold-table"></table>
+            </div>
           </section>
-          <div class="grid summary-grid">
-            <div>
-              <div class="summary-header">
-                <h3>Detection 彙總 <span class="badge badge-raw">濾波前</span></h3>
-              </div>
+
+          <section class="grid summary-grid">
+            <div class="panel">
+              <div class="summary-header"><h3>Detection summary <span class="badge badge-raw">raw</span></h3></div>
               <table id="detection-summary-table" class="summary-table"></table>
             </div>
-            <div>
-              <div class="summary-header">
-                <h3>Segmentation 彙總</h3>
-              </div>
+            <div class="panel">
+              <div class="summary-header"><h3>Segmentation summary</h3></div>
               <table id="segmentation-summary-table" class="summary-table"></table>
             </div>
-          </div>
-
-          <!-- Filtered Detection Section (IoU/CE/SR re-evaluated after trajectory filter) -->
-          <section id="filtered-detection-section" class="hidden">
-            <div class="summary-header">
-              <h3>Detection 彙總 <span class="badge badge-filtered">濾波後（分割實際使用）</span></h3>
-            </div>
-            <table id="filtered-detection-summary-table" class="summary-table" style="max-width:480px"></table>
           </section>
 
-          <!-- Trajectory Filter Section (before/after comparison) -->
-          <section id="trajectory-filter-section" class="hidden">
-            <div class="summary-header">
-              <h3>軌跡濾波 (Trajectory Filter) — Before / After</h3>
-            </div>
+          <section id="filtered-detection-section" class="panel hidden">
+            <div class="summary-header"><h3>Filtered detection <span class="badge badge-filtered">trajectory</span></h3></div>
+            <table id="filtered-detection-summary-table" class="summary-table"></table>
+          </section>
+
+          <section id="trajectory-filter-section" class="panel hidden">
+            <div class="summary-header"><h3>Trajectory filter</h3></div>
             <div class="grid summary-grid">
-              <div>
-                <h4>濾波前 (Before)</h4>
-                <table id="trajectory-filter-before-table" class="summary-table"></table>
-              </div>
-              <div>
-                <h4>濾波後 (After)</h4>
-                <table id="trajectory-filter-after-table" class="summary-table"></table>
-              </div>
+              <div><h4>Before</h4><table id="trajectory-filter-before-table" class="summary-table"></table></div>
+              <div><h4>After</h4><table id="trajectory-filter-after-table" class="summary-table"></table></div>
             </div>
             <div id="trajectory-filter-config" class="config-details"></div>
             <details>
-              <summary>Per-Video 軌跡濾波 Details</summary>
-              <table id="trajectory-filter-table"></table>
+              <summary>Per-video details</summary>
+              <div class="table-shell"><table id="trajectory-filter-table"></table></div>
             </details>
           </section>
 
-          <!-- Classification Section -->
-          <section id="classification-section" class="hidden">
+          <section id="classification-section" class="panel hidden">
             <div class="section-header">
-              <h3>影片層級分類結果</h3>
+              <div>
+                <p class="eyebrow">Classification</p>
+                <h3>Model decisions</h3>
+                <p id="classification-summary-explain" class="hint"></p>
+                <p id="classification-video-stats" class="hint"></p>
+              </div>
             </div>
-            <p id="classification-summary-explain" class="hint"></p>
+
             <div id="classification-threshold-panel" class="threshold-panel hidden">
-              <div class="threshold-card">
+              <section class="threshold-card">
                 <div class="threshold-card-header">
-                  <h4>Threshold 分析</h4>
+                  <h4>Threshold analysis</h4>
                   <span id="classification-threshold-basis" class="threshold-basis"></span>
                 </div>
-                <!-- 訓練時使用的 Youden / fixed 閾值 -->
                 <div id="classification-threshold-actual-row" class="threshold-actual-row hidden">
-                  <div class="threshold-row-label">訓練時使用
-                    <span id="classification-threshold-actual-method-badge" class="threshold-method-badge"></span>
-                  </div>
+                  <div class="threshold-row-label">Training threshold <span id="classification-threshold-actual-method-badge" class="threshold-method-badge"></span></div>
                   <div class="threshold-grid">
-                    <div class="threshold-main">
-                      <span class="threshold-label">閾值</span>
-                      <strong id="classification-threshold-actual-value">—</strong>
-                      <small id="classification-threshold-actual-j">—</small>
-                    </div>
+                    <div class="threshold-main"><span class="threshold-label">Value</span><strong id="classification-threshold-actual-value">-</strong><small id="classification-threshold-actual-j">-</small></div>
                     <div class="threshold-metrics">
-                      <div><label>Acc</label><span id="classification-threshold-actual-acc">—</span></div>
-                      <div><label>Precision</label><span id="classification-threshold-actual-precision">—</span></div>
-                      <div><label>Recall</label><span id="classification-threshold-actual-recall">—</span></div>
-                      <div><label>F1</label><span id="classification-threshold-actual-f1">—</span></div>
+                      <div><label>Acc</label><span id="classification-threshold-actual-acc">-</span></div>
+                      <div><label>Precision</label><span id="classification-threshold-actual-precision">-</span></div>
+                      <div><label>Recall</label><span id="classification-threshold-actual-recall">-</span></div>
+                      <div><label>F1</label><span id="classification-threshold-actual-f1">-</span></div>
                     </div>
                   </div>
                 </div>
-                <!-- 事後所有 predictions 跑出的 Max-F1 建議值 -->
-                <div class="threshold-row-label">事後分析 (Max-F1)</div>
+                <div class="threshold-row-label">Max-F1 threshold</div>
                 <div class="threshold-grid">
-                  <div class="threshold-main">
-                    <span class="threshold-label">建議值</span>
-                    <strong id="classification-threshold-value">—</strong>
-                    <small id="classification-threshold-sample">—</small>
-                  </div>
+                  <div class="threshold-main"><span class="threshold-label">Value</span><strong id="classification-threshold-value">-</strong><small id="classification-threshold-sample">-</small></div>
                   <div class="threshold-metrics">
-                    <div><label>Acc</label><span id="classification-threshold-acc">—</span></div>
-                    <div><label>Precision</label><span id="classification-threshold-precision">—</span></div>
-                    <div><label>Recall</label><span id="classification-threshold-recall">—</span></div>
-                    <div><label>F1</label><span id="classification-threshold-f1">—</span></div>
+                    <div><label>Acc</label><span id="classification-threshold-acc">-</span></div>
+                    <div><label>Precision</label><span id="classification-threshold-precision">-</span></div>
+                    <div><label>Recall</label><span id="classification-threshold-recall">-</span></div>
+                    <div><label>F1</label><span id="classification-threshold-f1">-</span></div>
                   </div>
                 </div>
-                <!-- 全域固定 0.5 對照 -->
-                <div class="threshold-row-label">對照分析 (Global threshold=0.500)</div>
+                <div class="threshold-row-label">Global threshold 0.500</div>
                 <div class="threshold-grid">
-                  <div class="threshold-main">
-                    <span class="threshold-label">固定值</span>
-                    <strong id="classification-threshold-global-value">0.500</strong>
-                    <small id="classification-threshold-global-sample">全部 predictions 單一閾值重算</small>
-                  </div>
+                  <div class="threshold-main"><span class="threshold-label">Value</span><strong id="classification-threshold-global-value">0.500</strong><small id="classification-threshold-global-sample">pooled predictions</small></div>
                   <div class="threshold-metrics">
-                    <div><label>Acc</label><span id="classification-threshold-global-acc">—</span></div>
-                    <div><label>Precision</label><span id="classification-threshold-global-precision">—</span></div>
-                    <div><label>Recall</label><span id="classification-threshold-global-recall">—</span></div>
-                    <div><label>F1</label><span id="classification-threshold-global-f1">—</span></div>
+                    <div><label>Acc</label><span id="classification-threshold-global-acc">-</span></div>
+                    <div><label>Precision</label><span id="classification-threshold-global-precision">-</span></div>
+                    <div><label>Recall</label><span id="classification-threshold-global-recall">-</span></div>
+                    <div><label>F1</label><span id="classification-threshold-global-f1">-</span></div>
                   </div>
                 </div>
                 <p id="classification-threshold-note" class="threshold-note"></p>
-              </div>
+              </section>
             </div>
+
             <div class="grid summary-grid">
               <div>
-                <div class="summary-header"><h4>分類彙總（主報告值）</h4></div>
+                <h4>Classification summary</h4>
                 <table id="classification-summary-table" class="summary-table"></table>
               </div>
               <div>
-                <div class="summary-header"><h4>混淆矩陣</h4></div>
-                <div id="confusion-matrix" class="confusion-matrix-container"></div>
+                <h4>Confusion matrix</h4>
+                <div id="confusion-matrix"></div>
               </div>
             </div>
-            <div id="classification-feature-importance" class="hidden" style="margin-top:1rem;">
-              <div class="summary-header">
-                <h4>特徵重要度（Top/Bottom 10）</h4>
-              </div>
-              <p id="classification-fi-meta" class="hint"></p>
-              <div class="grid summary-grid">
+
+            <section id="classification-feature-importance" class="feature-importance hidden">
+              <div class="section-header">
                 <div>
-                  <div class="summary-header"><h4>Top 10 重要特徵</h4></div>
-                  <table id="classification-fi-top-table" class="summary-table"></table>
+                  <h4>Feature importance</h4>
+                  <p id="classification-fi-meta" class="hint"></p>
                 </div>
-                <div>
-                  <div class="summary-header"><h4>Top 10 不重要特徵</h4></div>
-                  <table id="classification-fi-bottom-table" class="summary-table"></table>
+                <div class="segmented-control" id="classification-fi-mode">
+                  <button class="active" type="button" data-fi-mode="top">Top 10</button>
+                  <button type="button" data-fi-mode="detail">Detail</button>
                 </div>
               </div>
-            </div>
-            <div class="chart-header" style="margin-top:1rem;">
-              <h3>預測機率分佈</h3>
-              <div class="chart-actions">
-                <button class="ghost-button" data-chart-key="classificationChart" data-canvas-id="classification-chart" data-filename="classification_probs">下載 PNG</button>
-                <button class="ghost-button" data-export-chart="classificationChart" data-export-format="csv">複製 CSV</button>
+              <div class="feature-importance-layout">
+                <div>
+                  <h4 id="classification-fi-table-title">Top features</h4>
+                  <table id="classification-fi-top-table"></table>
+                </div>
+                <div id="classification-fi-bottom-panel">
+                  <h4>Lowest features</h4>
+                  <table id="classification-fi-bottom-table"></table>
+                </div>
               </div>
+            </section>
+
+            <div class="chart-panel flush">
+              <div class="chart-header">
+                <h3>Prediction probability</h3>
+                <div class="chart-actions">
+                  <button class="ghost-button compact" data-chart-key="classificationChart" data-canvas-id="classification-chart" data-filename="classification_probability">PNG</button>
+                  <button class="ghost-button compact" data-export-chart="classificationChart" data-export-format="csv">CSV</button>
+                </div>
+              </div>
+              <canvas id="classification-chart" height="260"></canvas>
             </div>
-            <canvas id="classification-chart" height="200"></canvas>
-            <div class="summary-header" style="margin-top:1rem;">
-              <h4>影片層級預測</h4>
+            <div class="table-shell">
+              <table id="classification-predictions-table"></table>
             </div>
-            <p id="classification-video-stats" class="hint"></p>
-            <table id="classification-predictions-table"></table>
           </section>
 
-          <!-- Voting / Modality Analysis Section -->
-          <section id="voting-section" class="hidden">
-            <div class="voting-section-header">
-              <h3>模態投票分析</h3>
-              <p id="voting-subjects-hint"></p>
-            </div>
-            <div class="voting-two-col">
-              <div class="voting-card">
-                <p class="voting-card-title">各模態分類準確率</p>
-                <table id="voting-modality-table" class="voting-modality-table"></table>
+          <section class="grid chart-section">
+            <div class="panel">
+              <div class="chart-header">
+                <h3>Detection per video</h3>
+                <div class="chart-actions">
+                  <button class="ghost-button compact" data-chart-key="detectionChart" data-canvas-id="detection-chart" data-filename="detection_metrics">PNG</button>
+                  <button class="ghost-button compact" data-export-chart="detectionChart" data-export-format="csv">CSV</button>
+                </div>
               </div>
-              <div class="voting-card">
-                <p class="voting-card-title">全模態投票（多數決）</p>
-                <div id="voting-five-result"></div>
+              <canvas id="detection-chart" height="260"></canvas>
+              <div class="table-shell"><table id="detection-table"></table></div>
+            </div>
+            <div class="panel">
+              <div class="chart-header">
+                <h3>Segmentation per video</h3>
+                <div class="chart-actions">
+                  <button class="ghost-button compact" data-chart-key="segmentationChart" data-canvas-id="segmentation-chart" data-filename="segmentation_metrics">PNG</button>
+                  <button class="ghost-button compact" data-export-chart="segmentationChart" data-export-format="csv">CSV</button>
+                </div>
               </div>
+              <canvas id="segmentation-chart" height="260"></canvas>
+              <div class="table-shell"><table id="segmentation-table"></table></div>
             </div>
-            <div class="voting-two-col">
-              <div class="voting-card">
-                <p class="voting-card-title">全模態投票（Soft voting）</p>
-                <div id="voting-five-soft-result"></div>
-              </div>
-            </div>
-            <div class="voting-combos-header">
-              <h4>子集組合排行</h4>
-              <span class="voting-combos-hint">取最多 3 個模態組合，多數決投票（僅顯示 Top 10）</span>
-            </div>
-            <table id="voting-combos-table" class="voting-combos-table"></table>
-            <div class="voting-combos-header">
-              <h4>子集組合排行（Soft voting）</h4>
-              <span class="voting-combos-hint">以模態機率平均後做二元判定（僅顯示 Top 10）</span>
-            </div>
-            <table id="voting-soft-combos-table" class="voting-combos-table"></table>
           </section>
-          <div class="grid">
-            <div>
-              <div class="chart-header">
-                <h3>Detection 指標</h3>
-                <div class="chart-actions">
-                  <button class="ghost-button" data-chart-key="detectionChart" data-canvas-id="detection-chart" data-filename="detection_metrics">下載 PNG</button>
-                  <button class="ghost-button" data-export-chart="detectionChart" data-export-format="csv">複製 CSV</button>
-                </div>
-              </div>
-              <canvas id="detection-chart"></canvas>
-              <table id="detection-table"></table>
-            </div>
-            <div>
-              <div class="chart-header">
-                <h3>Segmentation 指標</h3>
-                <div class="chart-actions">
-                  <button class="ghost-button" data-chart-key="segmentationChart" data-canvas-id="segmentation-chart" data-filename="segmentation_metrics">下載 PNG</button>
-                  <button class="ghost-button" data-export-chart="segmentationChart" data-export-format="csv">複製 CSV</button>
-                </div>
-              </div>
-              <canvas id="segmentation-chart"></canvas>
-              <table id="segmentation-table"></table>
-            </div>
-          </div>
-          <div class="grid visuals">
-            <div>
+
+          <section class="grid visuals">
+            <div class="panel">
               <div class="visual-header">
-                <h3>Detection 可視化</h3>
+                <h3>Detection visuals</h3>
                 <div class="tabs">
-                  <button data-category="detection_visualizations" class="tab active">Samples</button>
-                  <button data-category="detection_metrics" class="tab">Metrics</button>
+                  <button data-category="detection_visualizations" class="tab active" type="button">Samples</button>
+                  <button data-category="detection_metrics" class="tab" type="button">Metrics</button>
                 </div>
               </div>
               <div class="gallery" id="detection-gallery"></div>
             </div>
-            <div>
+            <div class="panel">
               <div class="visual-header">
-                <h3>Segmentation 可視化</h3>
+                <h3>Segmentation visuals</h3>
                 <div class="tabs">
-                  <button data-category="segmentation_overlays" class="tab active">Overlay</button>
-                  <button data-category="segmentation_errors" class="tab">Error Map</button>
+                  <button data-category="segmentation_overlays" class="tab active" type="button">Overlay</button>
+                  <button data-category="segmentation_errors" class="tab" type="button">Error map</button>
                 </div>
               </div>
               <div class="gallery" id="segmentation-gallery"></div>
             </div>
-          </div>
+          </section>
         </section>
       </main>
     </div>
-    <script src="/assets/app.js?v=20260415a"></script>
+    <script src="/assets/app.js?v=20260518c"></script>
   </body>
 </html>

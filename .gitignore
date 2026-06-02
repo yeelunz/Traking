@@ -67,6 +67,8 @@ tmp_*/
 # --- Checkpoint / pretrain caches ---
 ckpt/motion_pretrain_cache/
 ckpt/texture_pretrain_cache/
+ckpt/texture_inference_cache/
+ckpt/texture_pretrain_cache_soft_ratio/
 
 # --- Legacy data ---
 legacy_dataset/
@@ -76,6 +78,13 @@ legacy_result/
 analysis/*_benchmark*.json
 analysis/*_merged*.json
 analysis/depth_scale_control*.json
+analysis/*/
+analysis/*dataset_overview*
+analysis/subject_table_*
 
 # --- Misc numeric/unnamed temp files ---
 1.26
+scratch/
+*.png
+tools/*.ipynb
+schedules/*.bak

@@ -9,7 +9,8 @@ set "RESULTS_DIR=%~1"
 if "%RESULTS_DIR%"=="" set "RESULTS_DIR=results"
 
 set "PORT=%~2"
-if "%PORT%"=="" set "PORT=8008"
+if "%PORT%"=="" if defined SCHEDULE_VIEWER_PORT set "PORT=%SCHEDULE_VIEWER_PORT%"
+if "%PORT%"=="" set "PORT=8766"
 
 set "CONDA_ENV=%~3"
 if "%CONDA_ENV%"=="" (
@@ -29,13 +30,19 @@ if defined CONDA_EXE (
 	where conda >nul 2>&1 && set "CONDA_CMD=conda"
 )
 
-set "HOST=0.0.0.0"
-set "BROWSER_HOST=0.0.0.0"
+set "HOST=127.0.0.1"
+if defined SCHEDULE_VIEWER_HOST set "HOST=%SCHEDULE_VIEWER_HOST%"
+set "BROWSER_HOST=%HOST%"
 set "VIEWER_REQUIREMENTS=tools\schedule_web_viewer\requirements.txt"
 if "%HOST%"=="0.0.0.0" (
 	set "BROWSER_HOST=127.0.0.1"
+)
+
+rem Make repo-local imports deterministic when launching app.py by path.
+if defined PYTHONPATH (
+	set "PYTHONPATH=%CD%;%PYTHONPATH%"
 ) else (
-	set "BROWSER_HOST=%HOST%"
+	set "PYTHONPATH=%CD%"
 )
 
 set "CONDA_ACTIVATE_BAT="
@@ -82,6 +89,8 @@ if "%USE_CONDA_ACTIVATE%"=="1" (
 )
 echo Launching Schedule Results Viewer
 @echo   Results root: %RESULTS_DIR%
+@echo   Host: %HOST%
+@echo   Port: %PORT%
 
 
 rem Ensure viewer-specific dependencies exist before launching
@@ -117,7 +126,14 @@ if exist "%VIEWER_REQUIREMENTS%" (
 )
 
 echo Starting Schedule Results Viewer (press Ctrl+C to stop)...
-echo Open in browser: http://%BROWSER_HOST%:%PORT%
+call :StopOldViewerOnPort "%PORT%"
+for /f %%I in ('powershell -NoProfile -ExecutionPolicy Bypass -Command "[DateTimeOffset]::Now.ToUnixTimeSeconds()"') do set "CACHE_BUST=%%I"
+set "VIEWER_URL=http://%BROWSER_HOST%:%PORT%/?v=%CACHE_BUST%"
+echo Open in browser: %VIEWER_URL%
+
+if not "%SCHEDULE_VIEWER_NO_BROWSER%"=="1" (
+	start "" powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "Start-Sleep -Seconds 2; Start-Process '%VIEWER_URL%'"
+)
 
 if "%USE_CONDA_ACTIVATE%"=="1" (
 	call :RunInCondaEnv python tools\schedule_web_viewer\app.py --results "%RESULTS_DIR%" --host %HOST% --port %PORT%
@@ -134,11 +150,17 @@ if not "%EXIT_CODE%"=="0" (
 	echo Viewer exited with code %EXIT_CODE%.
 )
 echo.
-echo Open in browser: http://%BROWSER_HOST%:%PORT%
+echo Open in browser: %VIEWER_URL%
 pause
 
 endlocal
 goto :EOF
+
+:StopOldViewerOnPort
+setlocal
+set "TARGET_PORT=%~1"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$port=[int]'%TARGET_PORT%'; $conns=Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue; foreach($c in $conns){ $proc=Get-CimInstance Win32_Process -Filter ('ProcessId=' + $c.OwningProcess) -ErrorAction SilentlyContinue; if($proc -and $proc.CommandLine -match 'schedule_web_viewer\\app\.py'){ Write-Host ('Stopping old Schedule Viewer process PID ' + $proc.ProcessId + ' on port ' + $port); Stop-Process -Id $proc.ProcessId -Force } elseif($proc){ Write-Host ('[WARN] Port ' + $port + ' is already used by PID ' + $proc.ProcessId + ' (' + $proc.Name + '), not stopping it.') } }"
+endlocal & exit /b 0
 
 :RunInCondaEnv
 setlocal

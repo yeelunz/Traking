@@ -1,5 +1,10 @@
 const STANDALONE_GROUP_KEY = '__standalone__';
 const SHOW_LOCALIZATION_DEBUG = false;
+const SIDEBAR_RENDER_LIMIT = 180;
+const GROUP_CARD_LIMIT = 48;
+const GROUP_TABLE_LIMIT = 250;
+const CHART_POINT_LIMIT = 140;
+const GALLERY_ITEM_LIMIT = 60;
 
 const state = {
   experiments: [],
@@ -24,17 +29,23 @@ const state = {
   detectionCategory: 'detection_visualizations',
   segmentationCategory: 'segmentation_overlays',
   groupChartSelections: {},
-  losoChartSelections: {}
+  losoChartSelections: {},
+  currentOverviewCsv: '',
+  currentFeatureImportance: null,
+  featureImportanceMode: 'top',
+  searchTimer: null,
+  latestSelectionToken: 0
 };
 
 const DETECTION_SUMMARY_FIELDS = [
   { label: 'IoU', key: 'iou_mean', std: 'iou_std', percent: true },
   { label: 'Center Error (pix)', key: 'ce_mean', std: 'ce_std' },
-  { label: 'SR@0.5', key: 'success_rate_50', percent: true },
-  { label: 'SR@0.75', key: 'success_rate_75', percent: true },
-  { label: 'AUROC', key: 'success_auc' },
-  { label: 'ROI Fallback', key: 'roi_fallback_rate', percent: true },
-  { label: 'FPS', key: 'fps' },
+  { label: 'SR@0.5', key: 'success_rate_50', std: 'success_rate_50_std', percent: true },
+  { label: 'SR@0.75', key: 'success_rate_75', std: 'success_rate_75_std', percent: true },
+  { label: 'AUROC', key: 'success_auc', std: 'success_auc_std' },
+  { label: 'ROI Fallback (Eval frames)', key: 'roi_eval_fallback_rate', percent: true, numerator: 'roi_eval_fallback_frames', denominator: 'roi_eval_total_frames' },
+  { label: 'ROI Fallback (All frames)', key: 'roi_all_fallback_rate', percent: true, numerator: 'roi_all_fallback_frames', denominator: 'roi_all_total_frames' },
+  { label: 'FPS', key: 'fps', std: 'fps_std' },
   { label: 'Drift Rate', key: 'drift_rate' }
 ];
 
@@ -46,13 +57,13 @@ const SEGMENTATION_SUMMARY_FIELDS = [
 ];
 
 const CLASSIFICATION_SUMMARY_FIELDS = [
-  { label: 'Accuracy', key: 'accuracy', percent: true },
-  { label: 'Balanced Acc', key: 'balanced_accuracy', percent: true },
-  { label: 'Precision', key: 'precision_positive', percent: true },
-  { label: 'Recall', key: 'recall_positive', percent: true },
-  { label: 'Specificity', key: 'specificity', percent: true, allowNull: true, chartExclude: true },
-  { label: 'F1', key: 'f1_positive', percent: true },
-  { label: 'ROC AUC', key: 'roc_auc', percent: true, allowNull: true },
+  { label: 'Accuracy', key: 'accuracy', std: 'accuracy_std', percent: true },
+  { label: 'Balanced Acc', key: 'balanced_accuracy', std: 'balanced_accuracy_std', percent: true },
+  { label: 'Precision', key: 'precision_positive', std: 'precision_positive_std', percent: true },
+  { label: 'Recall', key: 'recall_positive', std: 'recall_positive_std', percent: true },
+  { label: 'Specificity', key: 'specificity', std: 'specificity_std', percent: true, allowNull: true, chartExclude: true },
+  { label: 'F1', key: 'f1_positive', std: 'f1_positive_std', percent: true },
+  { label: 'ROC AUC', key: 'roc_auc', std: 'roc_auc_std', percent: true, allowNull: true },
   { label: 'Brier Score', key: 'brier_score', decimals: 4 },
   { label: 'Reliability', key: 'reliability', decimals: 4 },
   { label: 'Resolution', key: 'resolution', decimals: 4 },
@@ -72,7 +83,16 @@ const TRAJECTORY_FILTER_FIELDS = [
   { label: 'Path Length', key: 'path_length', decimals: 1 },
 ];
 
-const SUMMARY_COLORS = ['#6aa5ff', '#f8c146', '#66dfc5', '#ff8ba7', '#bd93f9', '#94f7c5'];
+const SUMMARY_COLORS = ['#2563eb', '#0f766e', '#b45309', '#be123c', '#7c3aed', '#15803d'];
+const METRIC_ALIASES = {
+  accuracy: ['acc'],
+  balanced_accuracy: ['balanced_acc'],
+  precision_positive: ['precision'],
+  recall_positive: ['sensitivity', 'sens', 'senst', 'recall'],
+  specificity: ['speci', 'spec'],
+  f1_positive: ['f1'],
+  roc_auc: ['auc', 'auroc']
+};
 
 function withCacheBust(url, cacheBust) {
   if (!cacheBust) return url;
@@ -101,6 +121,36 @@ function escapeHtml(value) {
     .replace(/'/g, '&#39;');
 }
 
+function setStatusText(id, text) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = text;
+}
+
+function truncateMiddle(value, maxLength = 96) {
+  const text = String(value ?? '');
+  if (text.length <= maxLength) return text;
+  const keep = Math.max(12, Math.floor((maxLength - 1) / 2));
+  return `${text.slice(0, keep)}…${text.slice(-keep)}`;
+}
+
+function downsampleRows(rows, limit = CHART_POINT_LIMIT) {
+  if (!Array.isArray(rows) || rows.length <= limit) return rows || [];
+  const sampled = [];
+  const last = rows.length - 1;
+  for (let i = 0; i < limit; i += 1) {
+    sampled.push(rows[Math.round((i / (limit - 1)) * last)]);
+  }
+  return sampled;
+}
+
+function defer(fn) {
+  if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+    window.requestIdleCallback(fn, { timeout: 900 });
+    return;
+  }
+  window.setTimeout(fn, 0);
+}
+
 function ensureScheduleNotePanel() {
   let panel = document.getElementById('schedule-note-panel');
   if (panel) return panel;
@@ -108,18 +158,18 @@ function ensureScheduleNotePanel() {
   if (!main) return null;
   panel = document.createElement('section');
   panel.id = 'schedule-note-panel';
-  panel.className = 'hidden';
+  panel.className = 'panel hidden';
   panel.innerHTML = `
     <div class="section-header">
       <div>
-        <h2 id="schedule-note-title">排程 Note</h2>
+        <h2 id="schedule-note-title">Schedule note</h2>
         <p id="schedule-note-path"></p>
       </div>
       <div class="note-actions">
         <span id="schedule-note-status" class="note-status"></span>
       </div>
     </div>
-    <textarea id="schedule-note-input" rows="5" placeholder="在這裡記錄這個排程是做什麼的…"></textarea>
+    <textarea id="schedule-note-input" rows="4" placeholder="Add notes for this schedule"></textarea>
   `;
   main.insertBefore(panel, main.firstChild);
   return panel;
@@ -142,6 +192,17 @@ function formatPercent(value, digits = 2) {
   return `${(value * 100).toFixed(digits)}%`;
 }
 
+function formatPercentWithCount(value, numerator, denominator, digits = 2) {
+  const base = formatPercent(value, digits);
+  if (base === '—') return base;
+  const n = Number(numerator);
+  const d = Number(denominator);
+  if (Number.isFinite(n) && Number.isFinite(d) && d > 0) {
+    return `${base} (${Math.round(n)}/${Math.round(d)})`;
+  }
+  return base;
+}
+
 function formatPercentWithStd(value, std, digits = 2) {
   if (value === null || value === undefined) return '—';
   const base = formatPercent(value, digits);
@@ -156,6 +217,14 @@ function formatPercentValue(value, digits = 2) {
 
 function hasChartJs() {
   return typeof Chart !== 'undefined';
+}
+
+function configureChartTheme() {
+  if (!hasChartJs()) return;
+  Chart.defaults.color = 'rgba(245, 245, 247, 0.76)';
+  Chart.defaults.borderColor = 'rgba(255, 255, 255, 0.12)';
+  Chart.defaults.font.family = '-apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif';
+  Chart.defaults.plugins.legend.labels.color = 'rgba(245, 245, 247, 0.78)';
 }
 
 function clamp01(value) {
@@ -190,6 +259,11 @@ function rowsToCSV(rows) {
     .join('\n');
 }
 
+function formatCsvCell(value) {
+  if (value === null || value === undefined || value === '??') return '';
+  return String(value).replace(/\s+/g, ' ').trim();
+}
+
 async function copyTextToClipboard(text) {
   if (!text) return;
   if (navigator.clipboard?.writeText) {
@@ -212,17 +286,17 @@ async function copyTextToClipboard(text) {
 
 async function copyChartData(chartKey, format = 'csv') {
   if (!chartKey) {
-    alert('找不到圖表');
+    alert('Chart not found');
     return;
   }
   const chart = state[chartKey];
   if (!chart) {
-    alert('圖表尚未載入，請稍後再試');
+    alert('Chart is not loaded yet');
     return;
   }
   const labels = chart.data?.labels || [];
   if (!labels.length) {
-    alert('目前沒有可匯出的資料');
+    alert('No data to export');
     return;
   }
   const datasetEntries = (chart.data.datasets || [])
@@ -232,7 +306,7 @@ async function copyChartData(chartKey, format = 'csv') {
     })
     .filter((entry) => entry.visible);
   if (!datasetEntries.length) {
-    alert('所有序列都被隱藏，無法匯出。');
+    alert('All series are hidden; nothing to export.');
     return;
   }
   const header = ['Label', ...datasetEntries.map((entry) => entry.dataset.label || `Series ${entry.index + 1}`)];
@@ -261,10 +335,10 @@ async function copyChartData(chartKey, format = 'csv') {
   }
   try {
     await copyTextToClipboard(payload);
-    alert('圖表資料已複製到剪貼簿');
+    alert('Chart data copied');
   } catch (err) {
     console.error(err);
-    alert('複製失敗：' + err.message);
+    alert('Copy failed: ' + err.message);
   }
 }
 
@@ -279,7 +353,7 @@ function downloadChartImage(chartKey, canvasId, filenameBase) {
   const chartInstance = chartKey ? state[chartKey] : null;
   const canvas = chartInstance?.canvas || document.getElementById(canvasId);
   if (!canvas || !canvas.width || !canvas.height) {
-    alert('圖表尚未載入，無法匯出。');
+    alert('Chart is not loaded; cannot export.');
     return;
   }
   const exportCanvas = document.createElement('canvas');
@@ -287,7 +361,7 @@ function downloadChartImage(chartKey, canvasId, filenameBase) {
   exportCanvas.height = canvas.height;
   const ctx = exportCanvas.getContext('2d');
   if (!ctx) {
-    alert('瀏覽器不支援匯出畫布。');
+    alert('Canvas export is not supported by this browser.');
     return;
   }
   ctx.fillStyle = '#ffffff';
@@ -323,7 +397,7 @@ function setupDataExportButtons() {
       btn.disabled = true;
       try {
         await copyChartData(chartKey, format);
-        btn.textContent = '已複製';
+        btn.textContent = 'Copied';
         setTimeout(() => {
           btn.textContent = originalText;
         }, 1500);
@@ -334,30 +408,46 @@ function setupDataExportButtons() {
   });
 }
 
+
 function renderExperiments() {
   const list = document.getElementById('experiment-list');
-  list.innerHTML = '';
+  if (!list) return;
+  list.textContent = '';
   if (!state.filtered.length) {
     const empty = document.createElement('li');
-    empty.textContent = '沒有可顯示的實驗';
+    empty.textContent = 'No experiments match the current filter.';
     empty.classList.add('empty');
     list.appendChild(empty);
+    setStatusText('experiment-count', '0');
+    return;
   }
-  state.filtered.forEach((exp) => {
+
+  const visible = state.filtered.slice(0, SIDEBAR_RENDER_LIMIT);
+  const fragment = document.createDocumentFragment();
+  visible.forEach((exp) => {
     const li = document.createElement('li');
-    const foldSuffix = exp.is_loso && exp.fold_count ? ` (LOSO × ${exp.fold_count})` : '';
-    li.innerHTML = `<strong>${escapeHtml(exp.name)}${escapeHtml(foldSuffix)}</strong><br /><small>${escapeHtml(exp.relative_path)}</small>`;
+    const foldSuffix = exp.is_loso && exp.fold_count ? ` (LOSO x ${exp.fold_count})` : '';
     li.dataset.id = exp.id;
+    const title = document.createElement('strong');
+    title.textContent = `${exp.name}${foldSuffix}`;
+    const path = document.createElement('small');
+    path.textContent = exp.relative_path || exp.id;
+    li.appendChild(title);
+    li.appendChild(path);
     if (state.current && state.current.id === exp.id) {
       li.classList.add('active');
     }
-    li.addEventListener('click', () => selectExperiment(exp.id));
-    list.appendChild(li);
+    fragment.appendChild(li);
   });
-  const experimentCount = document.getElementById('experiment-count');
-  if (experimentCount) {
-    experimentCount.textContent = `${state.filtered.length} 筆`;
+
+  if (state.filtered.length > visible.length) {
+    const more = document.createElement('li');
+    more.className = 'empty';
+    more.textContent = `Showing ${visible.length} of ${state.filtered.length}; refine search to narrow results.`;
+    fragment.appendChild(more);
   }
+  list.appendChild(fragment);
+  setStatusText('experiment-count', `${visible.length}/${state.filtered.length}`);
 }
 
 function getSelectedGroup() {
@@ -391,6 +481,7 @@ function getScheduleNoteContext() {
   };
 }
 
+
 function renderScheduleNotePanel() {
   ensureScheduleNotePanel();
   const panel = document.getElementById('schedule-note-panel');
@@ -409,8 +500,8 @@ function renderScheduleNotePanel() {
     return;
   }
   panel.classList.remove('hidden');
-  title.textContent = `排程 Note：${ctx.label}`;
-  path.textContent = `排程位置：${ctx.pathLabel || '（單一實驗）'}`;
+  title.textContent = `Schedule note: ${ctx.label}`;
+  path.textContent = ctx.pathLabel || 'single experiment';
   input.value = ctx.note || '';
   status.textContent = '';
   status.className = 'note-status';
@@ -422,7 +513,7 @@ async function saveCurrentScheduleNote() {
   const ctx = getScheduleNoteContext();
   if (!input || !status || !ctx) return;
   const text = input.value;
-  status.textContent = '儲存中…';
+  status.textContent = 'Saving';
   status.className = 'note-status saving';
   try {
     await fetchJSON('/api/schedules/note', {
@@ -441,11 +532,11 @@ async function saveCurrentScheduleNote() {
       });
     }
     renderGroups();
-    status.textContent = '已儲存';
+    status.textContent = 'Saved';
     status.className = 'note-status saved';
   } catch (err) {
     console.error(err);
-    status.textContent = '儲存失敗';
+    status.textContent = 'Error';
     status.className = 'note-status error';
   }
 }
@@ -456,7 +547,7 @@ function queueScheduleNoteAutosave() {
     clearTimeout(state.noteAutosaveTimer);
   }
   if (status) {
-    status.textContent = '編輯中…';
+    status.textContent = 'Unsaved';
     status.className = 'note-status';
   }
   state.noteAutosaveTimer = setTimeout(() => {
@@ -473,18 +564,22 @@ function applySearch(term) {
   state.filtered = pool.filter((exp) => {
     if (!t) return true;
     return (
-      exp.name.toLowerCase().includes(t) ||
-      exp.models.join(' ').toLowerCase().includes(t) ||
-      exp.preprocs.join(' ').toLowerCase().includes(t) ||
-      (exp.relative_path || '').toLowerCase().includes(t)
+      String(exp.name || '').toLowerCase().includes(t) ||
+      (exp.models || []).join(' ').toLowerCase().includes(t) ||
+      (exp.preprocs || []).join(' ').toLowerCase().includes(t) ||
+      String(exp.relative_path || '').toLowerCase().includes(t)
     );
   });
   renderExperiments();
+  if (activeGroup && activeGroup.experiments.length > 1) {
+    renderGroupOverview();
+  }
 }
+
 
 function normalizeGroupLabel(key) {
   if (!key || key === STANDALONE_GROUP_KEY) {
-    return '單一實驗';
+    return 'Standalone experiments';
   }
   return key.replace(/\0/g, '').split('/').filter(Boolean).join(' / ');
 }
@@ -518,36 +613,43 @@ function buildGroups() {
   }
 }
 
+
 function renderGroups() {
   const list = document.getElementById('group-list');
   if (!list) return;
-  list.innerHTML = '';
+  list.textContent = '';
   if (!state.groups.length) {
     const li = document.createElement('li');
-    li.textContent = '沒有批次資料';
+    li.textContent = 'No schedules found.';
     li.classList.add('empty');
     list.appendChild(li);
-  } else {
-    state.groups.forEach((group) => {
-      const li = document.createElement('li');
-      const title = document.createElement('div');
-      title.innerHTML = `<strong>${escapeHtml(group.label)}</strong> <small>(${group.experiments.length})</small>`;
-      li.appendChild(title);
-      const note = document.createElement('div');
-      note.className = 'group-note-preview';
-      note.textContent = group.note || '尚未填寫 note';
-      li.appendChild(note);
-      if (state.selectedGroup === group.key) {
-        li.classList.add('active');
-      }
-      li.addEventListener('click', () => selectGroup(group.key));
-      list.appendChild(li);
-    });
+    setStatusText('group-count', '0');
+    return;
   }
-  const groupCount = document.getElementById('group-count');
-  if (groupCount) {
-    groupCount.textContent = `${state.groups.length} 組`;
-  }
+
+  const fragment = document.createDocumentFragment();
+  state.groups.forEach((group) => {
+    const li = document.createElement('li');
+    li.dataset.key = group.key;
+    const title = document.createElement('div');
+    const strong = document.createElement('strong');
+    strong.textContent = group.label;
+    const count = document.createElement('small');
+    count.textContent = ` (${group.experiments.length})`;
+    title.appendChild(strong);
+    title.appendChild(count);
+    li.appendChild(title);
+    const note = document.createElement('div');
+    note.className = 'group-note-preview';
+    note.textContent = group.note || 'No schedule note';
+    li.appendChild(note);
+    if (state.selectedGroup === group.key) {
+      li.classList.add('active');
+    }
+    fragment.appendChild(li);
+  });
+  list.appendChild(fragment);
+  setStatusText('group-count', `${state.groups.length}`);
 }
 
 function selectGroup(key) {
@@ -555,9 +657,17 @@ function selectGroup(key) {
   state.current = null;
   renderGroups();
   renderScheduleNotePanel();
-  renderGroupOverview();
   applySearch(state.searchTerm);
-  showWelcome();
+  renderGroupOverview();
+  const group = getSelectedGroup();
+  if (group && group.experiments.length === 1) {
+    selectExperiment(group.experiments[0].id);
+    return;
+  }
+  const welcome = document.getElementById('welcome');
+  const details = document.getElementById('experiment-details');
+  if (welcome) welcome.classList.toggle('hidden', Boolean(group));
+  if (details) details.classList.add('hidden');
 }
 
 function showWelcome() {
@@ -598,14 +708,14 @@ function showLosoOverview() {
 }
 
 function foldPreviewMetric(fold, section, key) {
-  return fold?.preview?.[section]?.[key];
+  return summaryMetricValue(fold?.preview?.[section], key);
 }
 
 function renderLosoFoldTable(folds) {
   const table = document.getElementById('loso-fold-table');
   if (!table) return;
   if (!folds || !folds.length) {
-    table.innerHTML = '<tr><td>無 fold 資料</td></tr>';
+    table.innerHTML = '<tr><td>No fold data</td></tr>';
     return;
   }
   const columns = [
@@ -613,14 +723,15 @@ function renderLosoFoldTable(folds) {
     { label: 'Det IoU', format: (f) => formatPercentWithStd(foldPreviewMetric(f, 'detection', 'iou_mean'), foldPreviewMetric(f, 'detection', 'iou_std')) },
     { label: 'Det Center Err', format: (f) => formatWithStd(foldPreviewMetric(f, 'detection', 'ce_mean'), foldPreviewMetric(f, 'detection', 'ce_std')) },
     { label: 'Det SR@0.5', format: (f) => formatPercent(foldPreviewMetric(f, 'detection', 'success_rate_50')) },
-    { label: 'Det ROI Fallback', format: (f) => formatPercent(foldPreviewMetric(f, 'detection', 'roi_fallback_rate')) },
+    { label: 'Det ROI FB (Eval)', format: (f) => formatPercentWithCount(foldPreviewMetric(f, 'detection', 'roi_eval_fallback_rate'), foldPreviewMetric(f, 'detection', 'roi_eval_fallback_frames'), foldPreviewMetric(f, 'detection', 'roi_eval_total_frames')) },
+    { label: 'Det ROI FB (All)', format: (f) => formatPercentWithCount(foldPreviewMetric(f, 'detection', 'roi_all_fallback_rate'), foldPreviewMetric(f, 'detection', 'roi_all_fallback_frames'), foldPreviewMetric(f, 'detection', 'roi_all_total_frames')) },
     { label: 'Seg Dice', format: (f) => formatPercentWithStd(foldPreviewMetric(f, 'segmentation', 'dice_mean'), foldPreviewMetric(f, 'segmentation', 'dice_std')) },
     { label: 'Seg IoU', format: (f) => formatPercentWithStd(foldPreviewMetric(f, 'segmentation', 'iou_mean'), foldPreviewMetric(f, 'segmentation', 'iou_std')) },
     { label: 'Seg Centroid', format: (f) => formatWithStd(foldPreviewMetric(f, 'segmentation', 'centroid_mean'), foldPreviewMetric(f, 'segmentation', 'centroid_std')) },
-    { label: 'Cls Acc', format: (f) => formatPercent(foldPreviewMetric(f, 'classification', 'accuracy')) },
-    { label: 'Cls F1', format: (f) => formatPercent(foldPreviewMetric(f, 'classification', 'f1_positive')) },
+    { label: 'Cls Acc', format: (f) => formatPercentWithStd(foldPreviewMetric(f, 'classification', 'accuracy'), foldPreviewMetric(f, 'classification', 'accuracy_std')) },
+    { label: 'Cls Sensitivity', format: (f) => formatPercentWithStd(foldPreviewMetric(f, 'classification', 'recall_positive'), foldPreviewMetric(f, 'classification', 'recall_positive_std')) },
     { label: 'Cls AUC', format: (f) => formatNumber(foldPreviewMetric(f, 'classification', 'roc_auc'), 4) },
-    { label: 'Cls Brier', format: (f) => formatNumber(foldPreviewMetric(f, 'classification', 'brier_score'), 4) }
+    { label: 'Cls Specificity', format: (f) => formatPercentWithStd(foldPreviewMetric(f, 'classification', 'specificity'), foldPreviewMetric(f, 'classification', 'specificity_std')) }
   ];
   const thead = '<tr>' + columns.map((c) => `<th>${c.label}</th>`).join('') + '</tr>';
   const tbody = folds
@@ -633,7 +744,38 @@ function renderLosoFoldTable(folds) {
 }
 
 function previewMetric(exp, section, key) {
-  return exp?.preview?.[section]?.[key];
+  return summaryMetricValue(exp?.preview?.[section], key);
+}
+
+function summaryMetricValue(summary, key) {
+  if (!summary || !key) return undefined;
+  const direct = summary[key];
+  if (direct !== null && direct !== undefined) return direct;
+  const mean = summary[`${key}_mean`];
+  if (mean !== null && mean !== undefined) return mean;
+  for (const alias of (METRIC_ALIASES[key] || [])) {
+    const aliasValue = summary[alias];
+    if (aliasValue !== null && aliasValue !== undefined) return aliasValue;
+    const aliasMean = summary[`${alias}_mean`];
+    if (aliasMean !== null && aliasMean !== undefined) return aliasMean;
+  }
+  return direct;
+}
+
+function summaryMetricStd(summary, field) {
+  if (!summary || !field) return undefined;
+  const stdKey = field.std || (field.key ? `${field.key}_std` : null);
+  if (!stdKey) return undefined;
+  const direct = summary[stdKey];
+  if (direct !== null && direct !== undefined) return direct;
+  if (field.key && field.key.endsWith('_mean')) {
+    return summary[`${field.key.slice(0, -5)}_std`];
+  }
+  for (const alias of (METRIC_ALIASES[field.key] || [])) {
+    const aliasStd = summary[`${alias}_std`];
+    if (aliasStd !== null && aliasStd !== undefined) return aliasStd;
+  }
+  return undefined;
 }
 
 function initializeGroupChartSelection(group) {
@@ -730,13 +872,13 @@ function renderLosoChartControls(expId, folds) {
   const header = document.createElement('div');
   header.className = 'chart-controls-header';
   const title = document.createElement('h4');
-  title.textContent = `比較圖顯示 folds (${selection.size}/${folds.length})`;
+  title.textContent = `Chart folds (${selection.size}/${folds.length})`;
   header.appendChild(title);
   const actions = document.createElement('div');
   const selectAll = document.createElement('button');
   selectAll.type = 'button';
   selectAll.className = 'ghost-button compact';
-  selectAll.textContent = '全選';
+  selectAll.textContent = 'Select all';
   selectAll.addEventListener('click', () => {
     setLosoChartSelection(expId, folds.map((f) => f.exp_id).filter(Boolean));
     renderLosoChartControls(expId, folds);
@@ -745,7 +887,7 @@ function renderLosoChartControls(expId, folds) {
   const clearAll = document.createElement('button');
   clearAll.type = 'button';
   clearAll.className = 'ghost-button compact';
-  clearAll.textContent = '清除';
+  clearAll.textContent = 'Clear';
   clearAll.addEventListener('click', () => {
     setLosoChartSelection(expId, []);
     renderLosoChartControls(expId, folds);
@@ -790,6 +932,214 @@ function getSelectedGroupExperiments(group) {
   return group.experiments.filter((exp) => selection.has(exp.id));
 }
 
+function metricNumber(exp, section, key) {
+  const value = previewMetric(exp, section, key);
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function sortExperimentsForOverview(experiments) {
+  return (experiments || [])
+    .map((exp, index) => ({ exp, index }))
+    .sort((a, b) => {
+      const bAcc = metricNumber(b.exp, 'classification', 'accuracy') ?? -Infinity;
+      const aAcc = metricNumber(a.exp, 'classification', 'accuracy') ?? -Infinity;
+      if (bAcc !== aAcc) return bAcc - aAcc;
+      const bSens = metricNumber(b.exp, 'classification', 'recall_positive') ?? -Infinity;
+      const aSens = metricNumber(a.exp, 'classification', 'recall_positive') ?? -Infinity;
+      if (bSens !== aSens) return bSens - aSens;
+      const bSpec = metricNumber(b.exp, 'classification', 'specificity') ?? -Infinity;
+      const aSpec = metricNumber(a.exp, 'classification', 'specificity') ?? -Infinity;
+      if (bSpec !== aSpec) return bSpec - aSpec;
+      const bDet = metricNumber(b.exp, 'detection', 'iou_mean') ?? -Infinity;
+      const aDet = metricNumber(a.exp, 'detection', 'iou_mean') ?? -Infinity;
+      if (bDet !== aDet) return bDet - aDet;
+      return a.index - b.index;
+    })
+    .map((item) => item.exp);
+}
+
+function buildOverviewTableModel(rankedExperiments) {
+  const columnGroups = [
+    {
+      label: 'Final decision',
+      columns: [
+        { label: 'Accuracy', format: (exp) => formatPercentWithStd(previewMetric(exp, 'classification', 'accuracy'), previewMetric(exp, 'classification', 'accuracy_std')) },
+        { label: 'Sensitivity', format: (exp) => formatPercentWithStd(previewMetric(exp, 'classification', 'recall_positive'), previewMetric(exp, 'classification', 'recall_positive_std')) },
+        { label: 'Specificity', format: (exp) => formatPercentWithStd(previewMetric(exp, 'classification', 'specificity'), previewMetric(exp, 'classification', 'specificity_std')) },
+        { label: 'AUC', format: (exp) => formatPercentWithStd(previewMetric(exp, 'classification', 'roc_auc'), previewMetric(exp, 'classification', 'roc_auc_std')) },
+      ],
+    },
+    {
+      label: 'Detection',
+      columns: [
+        { label: 'IoU', format: (exp) => formatPercentWithStd(previewMetric(exp, 'detection', 'iou_mean'), previewMetric(exp, 'detection', 'iou_std')) },
+        { label: 'Center err', format: (exp) => formatWithStd(previewMetric(exp, 'detection', 'ce_mean'), previewMetric(exp, 'detection', 'ce_std')) },
+        { label: 'ROI eval', format: (exp) => formatPercentWithCount(previewMetric(exp, 'detection', 'roi_eval_fallback_rate'), previewMetric(exp, 'detection', 'roi_eval_fallback_frames'), previewMetric(exp, 'detection', 'roi_eval_total_frames')) },
+        { label: 'ROI all', format: (exp) => formatPercentWithCount(previewMetric(exp, 'detection', 'roi_all_fallback_rate'), previewMetric(exp, 'detection', 'roi_all_fallback_frames'), previewMetric(exp, 'detection', 'roi_all_total_frames')) },
+        { label: 'FPS', format: (exp) => formatWithStd(previewMetric(exp, 'detection', 'fps_mean') ?? previewMetric(exp, 'detection', 'fps'), previewMetric(exp, 'detection', 'fps_std')) },
+      ],
+    },
+    {
+      label: 'Segmentation',
+      columns: [
+        { label: 'Dice', format: (exp) => formatPercentWithStd(previewMetric(exp, 'segmentation', 'dice_mean'), previewMetric(exp, 'segmentation', 'dice_std')) },
+        { label: 'IoU', format: (exp) => formatPercentWithStd(previewMetric(exp, 'segmentation', 'iou_mean'), previewMetric(exp, 'segmentation', 'iou_std')) },
+        { label: 'Centroid', format: (exp) => formatWithStd(previewMetric(exp, 'segmentation', 'centroid_mean'), previewMetric(exp, 'segmentation', 'centroid_std')) },
+        { label: 'FPS', format: (exp) => formatWithStd(previewMetric(exp, 'segmentation', 'fps_mean'), previewMetric(exp, 'segmentation', 'fps_std')) },
+      ],
+    },
+  ];
+  return {
+    columnGroups,
+    columns: columnGroups.flatMap((groupDef) => groupDef.columns),
+    rows: (rankedExperiments || []).slice(0, GROUP_TABLE_LIMIT),
+  };
+}
+
+function buildOverviewCsv(rows, columns) {
+  const groupHeader = [
+    'Rank',
+    'Experiment',
+    'Final decision',
+    '',
+    '',
+    '',
+    'Detection',
+    '',
+    '',
+    '',
+    '',
+    'Segmentation',
+    '',
+    '',
+    '',
+  ];
+  const metricHeader = [
+    '',
+    '',
+    ...columns.map((col) => col.label),
+  ];
+  const body = rows.map((exp, index) => [
+    index + 1,
+    exp.name,
+    ...columns.map((col) => formatCsvCell(col.format(exp))),
+  ]);
+  return rowsToCSV([groupHeader, metricHeader, ...body]);
+}
+
+function bestByMetric(experiments, section, key) {
+  let best = null;
+  let bestValue = -Infinity;
+  (experiments || []).forEach((exp) => {
+    const value = metricNumber(exp, section, key);
+    if (value !== null && value > bestValue) {
+      best = exp;
+      bestValue = value;
+    }
+  });
+  return best ? { exp: best, value: bestValue } : null;
+}
+
+function averageMetric(experiments, section, key) {
+  const values = (experiments || [])
+    .map((exp) => metricNumber(exp, section, key))
+    .filter((value) => value !== null);
+  if (!values.length) return null;
+  return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+
+function scoreToneClass(value) {
+  if (value === null || value === undefined) return 'score-muted';
+  if (value >= 0.85) return 'score-great';
+  if (value >= 0.7) return 'score-good';
+  if (value >= 0.55) return 'score-watch';
+  return 'score-low';
+}
+
+function scoreBarStyle(value) {
+  const clamped = clamp01(value);
+  return `width: ${((clamped ?? 0) * 100).toFixed(1)}%`;
+}
+
+function overviewMetric(label, value, options = {}) {
+  const text = options.raw ? formatNumber(value, options.digits ?? 3) : formatPercent(value, options.digits ?? 2);
+  return `
+    <div class="overview-mini ${scoreToneClass(options.raw ? null : value)}">
+      <div><span>${escapeHtml(label)}</span><strong>${text}</strong></div>
+      ${options.raw ? '' : `<div class="score-track"><i style="${scoreBarStyle(value)}"></i></div>`}
+    </div>`;
+}
+
+function experimentChips(exp) {
+  const name = String(exp?.name || '');
+  const lower = name.toLowerCase();
+  const chips = [];
+  const tsc = lower.match(/tscv\d+/);
+  const steps = lower.match(/(?:^|_)(32|64|128|256|512)(?:_|$)/);
+  if (tsc) chips.push(tsc[0].toUpperCase());
+  if (steps) chips.push(`${steps[1]} step`);
+  if (lower.includes('patchtst')) chips.push('PatchTST');
+  if (lower.includes('multirocket')) chips.push('MultiRocket');
+  if (lower.includes('tabv8')) chips.push('TabV8');
+  (exp?.models || []).slice(0, 1).forEach((model) => chips.push(model));
+  return Array.from(new Set(chips.filter(Boolean))).slice(0, 4);
+}
+
+function rankBadgeClass(index) {
+  if (index === 0) return 'rank-1';
+  if (index === 1) return 'rank-2';
+  if (index === 2) return 'rank-3';
+  return 'rank-other';
+}
+
+function renderOverviewHighlights(group, experiments) {
+  const container = document.getElementById('overview-highlights');
+  if (!container) return;
+  const ranked = sortExperimentsForOverview(experiments);
+  const bestOverall = ranked[0] ? { exp: ranked[0], value: metricNumber(ranked[0], 'classification', 'accuracy') } : null;
+  const bestSensitivity = bestByMetric(experiments, 'classification', 'recall_positive');
+  const bestSpecificity = bestByMetric(experiments, 'classification', 'specificity');
+  const bestDetection = bestByMetric(experiments, 'detection', 'iou_mean');
+  const bestSegmentation = bestByMetric(experiments, 'segmentation', 'dice_mean');
+  const avgAccuracy = averageMetric(experiments, 'classification', 'accuracy');
+  const avgDetection = averageMetric(experiments, 'detection', 'iou_mean');
+  const avgSegmentation = averageMetric(experiments, 'segmentation', 'dice_mean');
+
+  const summaryCards = [
+    { label: 'Avg accuracy', value: avgAccuracy, sub: `${experiments.length}/${group.experiments.length} shown` },
+    { label: 'Avg detection', value: avgDetection, sub: 'IoU' },
+    { label: 'Avg segmentation', value: avgSegmentation, sub: 'Dice' },
+    { label: 'Best sensitivity', value: bestSensitivity?.value, sub: bestSensitivity?.exp?.name, exp: bestSensitivity?.exp },
+    { label: 'Best specificity', value: bestSpecificity?.value, sub: bestSpecificity?.exp?.name, exp: bestSpecificity?.exp },
+  ];
+
+  const heroName = bestOverall?.exp?.name || 'No classification result';
+  const heroValue = bestOverall?.value;
+  container.innerHTML = `
+    <article class="overview-highlight overview-highlight-main ${bestOverall?.exp ? 'clickable' : ''}" ${bestOverall?.exp ? `data-id="${escapeHtml(bestOverall.exp.id)}"` : ''}>
+      <div>
+        <span class="overview-label">Best overall</span>
+        <strong>${formatPercent(heroValue)}</strong>
+        <p title="${escapeHtml(heroName)}">${escapeHtml(heroName)}</p>
+      </div>
+      <div class="overview-hero-metrics">
+        ${overviewMetric('Sensitivity', bestOverall?.exp ? metricNumber(bestOverall.exp, 'classification', 'recall_positive') : null)}
+        ${overviewMetric('Specificity', bestOverall?.exp ? metricNumber(bestOverall.exp, 'classification', 'specificity') : null)}
+        ${overviewMetric('Detection IoU', bestDetection?.value)}
+        ${overviewMetric('Seg Dice', bestSegmentation?.value)}
+      </div>
+    </article>
+    ${summaryCards.map((item) => `
+      <article class="overview-highlight ${item.exp ? 'clickable' : ''}" ${item.exp ? `data-id="${escapeHtml(item.exp.id)}"` : ''}>
+        <span class="overview-label">${escapeHtml(item.label)}</span>
+        <strong>${formatPercent(item.value)}</strong>
+        <p title="${escapeHtml(item.sub || '')}">${escapeHtml(truncateMiddle(item.sub || 'No data', 42))}</p>
+        <div class="score-track"><i style="${scoreBarStyle(item.value)}"></i></div>
+      </article>`).join('')}
+  `;
+}
+
 function renderGroupChartControls(group) {
   const container = document.getElementById('group-chart-controls');
   if (!container) return;
@@ -804,13 +1154,13 @@ function renderGroupChartControls(group) {
   const header = document.createElement('div');
   header.className = 'chart-controls-header';
   const title = document.createElement('h4');
-  title.textContent = `比較圖顯示實驗 (${selection.size}/${group.experiments.length})`;
+  title.textContent = `Chart experiments (${selection.size}/${group.experiments.length})`;
   header.appendChild(title);
   const actions = document.createElement('div');
   const selectAll = document.createElement('button');
   selectAll.type = 'button';
   selectAll.className = 'ghost-button compact';
-  selectAll.textContent = '全選';
+  selectAll.textContent = 'Select all';
   selectAll.addEventListener('click', () => {
     setGroupChartSelection(group.key, group.experiments.map((exp) => exp.id));
     renderGroupChartControls(group);
@@ -819,7 +1169,7 @@ function renderGroupChartControls(group) {
   const clearAll = document.createElement('button');
   clearAll.type = 'button';
   clearAll.className = 'ghost-button compact';
-  clearAll.textContent = '清除';
+  clearAll.textContent = 'Clear';
   clearAll.addEventListener('click', () => {
     setGroupChartSelection(group.key, []);
     renderGroupChartControls(group);
@@ -877,8 +1227,10 @@ function updateGroupCharts(group) {
   }
 }
 
+
 function renderGroupOverview() {
   const section = document.getElementById('group-overview');
+  const highlights = document.getElementById('overview-highlights');
   const grid = document.getElementById('compare-grid');
   const table = document.getElementById('compare-table');
   const charts = document.getElementById('group-chart-grid');
@@ -889,124 +1241,125 @@ function renderGroupOverview() {
   const group = state.groups.find((g) => g.key === state.selectedGroup);
   if (!group || group.experiments.length <= 1) {
     section.classList.add('hidden');
-    if (grid) grid.innerHTML = '';
-    if (table) table.innerHTML = '';
+    state.currentOverviewCsv = '';
+    if (highlights) highlights.textContent = '';
+    if (grid) grid.textContent = '';
+    if (table) table.textContent = '';
     if (charts) charts.classList.add('hidden');
     if (controls) {
       controls.classList.add('hidden');
-      controls.innerHTML = '';
+      controls.textContent = '';
     }
     renderGroupSummaryChart('group-detection-chart', [], 'detection', DETECTION_SUMMARY_FIELDS, 'groupDetectionChart');
     renderGroupSummaryChart('group-segmentation-chart', [], 'segmentation', SEGMENTATION_SUMMARY_FIELDS, 'groupSegmentationChart');
     renderGroupSummaryChart('group-classification-chart', [], 'classification', CLASSIFICATION_SUMMARY_FIELDS, 'groupClassificationChart');
-    if (title) title.textContent = '批次比較';
+    if (title) title.textContent = 'Schedule comparison';
     if (subtitle) subtitle.textContent = '';
     return;
   }
+
   section.classList.remove('hidden');
-  if (title) title.textContent = `${group.label} - 批次比較`;
-  if (subtitle) subtitle.textContent = `${group.experiments.length} 個實驗 (點選卡片可切換詳情)`;
-  initializeGroupChartSelection(group);
-  if (grid) {
-    grid.innerHTML = '';
-    group.experiments.forEach((exp) => {
-      const card = document.createElement('div');
-      card.className = 'compare-card';
-      card.innerHTML = `
-        <h4>${escapeHtml(exp.name)}</h4>
-        <p>${escapeHtml(exp.relative_path)}</p>
-        <div class="compare-metrics">
-          <div class="compare-metric"><label>Det IoU</label><span>${formatPercent(previewMetric(exp, 'detection', 'iou_mean'))}</span></div>
-          <div class="compare-metric"><label>Det SR@0.5</label><span>${formatPercent(previewMetric(exp, 'detection', 'success_rate_50'))}</span></div>
-          <div class="compare-metric"><label>Seg Dice</label><span>${formatPercent(previewMetric(exp, 'segmentation', 'dice_mean'))}</span></div>
-          <div class="compare-metric"><label>Seg IoU</label><span>${formatPercent(previewMetric(exp, 'segmentation', 'iou_mean'))}</span></div>
-          <div class="compare-metric"><label>Cls Acc</label><span>${formatPercent(previewMetric(exp, 'classification', 'accuracy'))}</span></div>
-          <div class="compare-metric"><label>Cls F1</label><span>${formatPercent(previewMetric(exp, 'classification', 'f1_positive'))}</span></div>
-          <div class="compare-metric"><label>Cls Brier</label><span>${formatNumber(previewMetric(exp, 'classification', 'brier_score'), 4)}</span></div>
-        </div>`;
-      card.addEventListener('click', () => selectExperiment(exp.id));
-      if (state.current && state.current.id === exp.id) {
-        card.classList.add('active');
-      }
-      grid.appendChild(card);
-    });
+  const filteredForGroup = state.searchTerm ? state.filtered.filter((exp) => exp.group_path === group.key || (!exp.group_path && group.key === STANDALONE_GROUP_KEY)) : group.experiments;
+  const overviewExperiments = state.searchTerm ? filteredForGroup : group.experiments;
+  const rankedExperiments = sortExperimentsForOverview(overviewExperiments);
+  if (title) title.textContent = group.label;
+  if (subtitle) {
+    const filteredNote = overviewExperiments.length === group.experiments.length
+      ? `${group.experiments.length} experiments`
+      : `${overviewExperiments.length} of ${group.experiments.length} experiments`;
+    subtitle.textContent = `${filteredNote}, ranked by final decision accuracy. Sensitivity and specificity show the classifier tradeoff.`;
   }
+  initializeGroupChartSelection(group);
+  renderOverviewHighlights(group, overviewExperiments);
+
+  if (grid) {
+    grid.textContent = '';
+    grid.className = 'compare-grid overview-list';
+    const fragment = document.createDocumentFragment();
+    if (!rankedExperiments.length) {
+      const empty = document.createElement('div');
+      empty.className = 'compare-card overview-row overview-notice';
+      empty.innerHTML = `<div></div><div><h4>No experiments match this search</h4><p>Clear or adjust the search term.</p></div>`;
+      fragment.appendChild(empty);
+    }
+    rankedExperiments.slice(0, GROUP_CARD_LIMIT).forEach((exp, index) => {
+      const acc = metricNumber(exp, 'classification', 'accuracy');
+      const sens = metricNumber(exp, 'classification', 'recall_positive');
+      const spec = metricNumber(exp, 'classification', 'specificity');
+      const det = metricNumber(exp, 'detection', 'iou_mean');
+      const seg = metricNumber(exp, 'segmentation', 'dice_mean');
+      const auc = metricNumber(exp, 'classification', 'roc_auc');
+      const chips = experimentChips(exp)
+        .map((chip) => `<span>${escapeHtml(chip)}</span>`)
+        .join('');
+      const card = document.createElement('div');
+      card.className = `compare-card overview-row ${scoreToneClass(acc)}`;
+      card.dataset.id = exp.id;
+      if (state.current && state.current.id === exp.id) card.classList.add('active');
+      card.innerHTML = `
+        <div class="overview-rank"><span class="rank-badge ${rankBadgeClass(index)}">${index + 1}</span></div>
+        <div class="overview-name">
+          <h4>${escapeHtml(exp.name)}</h4>
+          <p title="${escapeHtml(exp.relative_path || '')}">${escapeHtml(truncateMiddle(exp.relative_path || '', 96))}</p>
+          <div class="overview-chips">${chips}</div>
+        </div>
+        <div class="overview-score">
+          <span>Accuracy</span>
+          <strong>${formatPercent(acc)}</strong>
+          <div class="score-track"><i style="${scoreBarStyle(acc)}"></i></div>
+        </div>
+        <div class="overview-metric-strip">
+          ${overviewMetric('Sensitivity', sens)}
+          ${overviewMetric('Specificity', spec)}
+          ${overviewMetric('Det IoU', det)}
+          ${overviewMetric('Seg Dice', seg)}
+          ${overviewMetric('AUC', auc)}
+        </div>`;
+      fragment.appendChild(card);
+    });
+    if (rankedExperiments.length > GROUP_CARD_LIMIT) {
+      const notice = document.createElement('div');
+      notice.className = 'compare-card overview-row overview-notice';
+      notice.innerHTML = `<div></div><div><h4>${rankedExperiments.length - GROUP_CARD_LIMIT} more experiments</h4><p>Use search to focus this schedule.</p></div>`;
+      fragment.appendChild(notice);
+    }
+    grid.appendChild(fragment);
+  }
+
   if (table) {
-    const columns = [
-      { label: 'Experiment', key: 'name', format: (exp) => exp.name },
-      {
-        label: 'Det IoU',
-        key: 'det_iou',
-        format: (exp) => formatPercentWithStd(previewMetric(exp, 'detection', 'iou_mean'), previewMetric(exp, 'detection', 'iou_std'))
-      },
-      {
-        label: 'Det Center Err',
-        key: 'det_ce',
-        format: (exp) => formatWithStd(previewMetric(exp, 'detection', 'ce_mean'), previewMetric(exp, 'detection', 'ce_std'))
-      },
-      {
-        label: 'Det SR@0.5',
-        key: 'det_sr50',
-        format: (exp) => formatPercentWithStd(previewMetric(exp, 'detection', 'success_rate_50'), previewMetric(exp, 'detection', 'success_rate_50_std'))
-      },
-      {
-        label: 'Det FPS',
-        key: 'det_fps',
-        format: (exp) => formatWithStd(
-          previewMetric(exp, 'detection', 'fps_mean') ?? previewMetric(exp, 'detection', 'fps'),
-          previewMetric(exp, 'detection', 'fps_std')
-        )
-      },
-      {
-        label: 'Seg Dice',
-        key: 'seg_dice',
-        format: (exp) => formatPercentWithStd(previewMetric(exp, 'segmentation', 'dice_mean'), previewMetric(exp, 'segmentation', 'dice_std'))
-      },
-      {
-        label: 'Seg IoU',
-        key: 'seg_iou',
-        format: (exp) => formatPercentWithStd(previewMetric(exp, 'segmentation', 'iou_mean'), previewMetric(exp, 'segmentation', 'iou_std'))
-      },
-      {
-        label: 'Seg Centroid',
-        key: 'seg_centroid',
-        format: (exp) => formatWithStd(previewMetric(exp, 'segmentation', 'centroid_mean'), previewMetric(exp, 'segmentation', 'centroid_std'))
-      },
-      {
-        label: 'Seg FPS',
-        key: 'seg_fps',
-        format: (exp) => formatWithStd(previewMetric(exp, 'segmentation', 'fps_mean'), previewMetric(exp, 'segmentation', 'fps_std'))
-      },
-      {
-        label: 'Cls Acc',
-        key: 'cls_acc',
-        format: (exp) => formatPercent(previewMetric(exp, 'classification', 'accuracy'))
-      },
-      {
-        label: 'Cls F1',
-        key: 'cls_f1',
-        format: (exp) => formatPercent(previewMetric(exp, 'classification', 'f1_positive'))
-      },
-      {
-        label: 'Cls AUC',
-        key: 'cls_auc',
-        format: (exp) => formatNumber(previewMetric(exp, 'classification', 'roc_auc'), 4)
-      },
-      {
-        label: 'Cls Brier',
-        key: 'cls_brier',
-        format: (exp) => formatNumber(previewMetric(exp, 'classification', 'brier_score'), 4)
-      }
-    ];
-    const thead = '<tr>' + columns.map((c) => `<th>${c.label}</th>`).join('') + '</tr>';
-    const tbody = group.experiments
-      .map((exp) => '<tr>' + columns.map((col) => `<td>${col.format(exp)}</td>`).join('') + '</tr>')
-      .join('');
-    table.innerHTML = thead + tbody;
+    table.className = 'overview-table';
+    const { columnGroups, columns, rows } = buildOverviewTableModel(rankedExperiments);
+    state.currentOverviewCsv = buildOverviewCsv(rows, columns);
+    const groupHead = `
+      <tr class="overview-table-groups">
+        <th rowspan="2">Rank</th>
+        <th rowspan="2">Experiment</th>
+        ${columnGroups.map((groupDef) => `<th colspan="${groupDef.columns.length}">${escapeHtml(groupDef.label)}</th>`).join('')}
+      </tr>`;
+    const metricHead = `<tr>${columns.map((c) => `<th>${escapeHtml(c.label)}</th>`).join('')}</tr>`;
+    const tbody = rows.map((exp, index) => {
+      const rowClass = index < 3 ? 'top-rank' : '';
+      const nameCell = `
+        <td class="exp-cell">
+          <strong>${escapeHtml(exp.name)}</strong>
+          <small title="${escapeHtml(exp.relative_path || '')}">${escapeHtml(truncateMiddle(exp.relative_path || '', 86))}</small>
+        </td>`;
+      return `
+        <tr class="${rowClass}" data-exp-id="${escapeHtml(exp.id)}">
+          <td><span class="rank-badge ${rankBadgeClass(index)}">${index + 1}</span></td>
+          ${nameCell}
+          ${columns.map((col) => `<td>${col.format(exp)}</td>`).join('')}
+        </tr>`;
+    }).join('');
+    const footer = rankedExperiments.length > rows.length
+      ? `<tr><td colspan="${columns.length + 2}">Showing ${rows.length} of ${rankedExperiments.length}. Use search to narrow the table.</td></tr>`
+      : '';
+    table.innerHTML = groupHead + metricHead + tbody + footer;
   }
   renderGroupChartControls(group);
-  updateGroupCharts(group);
+  defer(() => updateGroupCharts(group));
 }
+
 
 async function loadExperiments(options = {}) {
   const data = await fetchJSON('/api/experiments', { cacheBust: !!options.cacheBust });
@@ -1020,7 +1373,17 @@ async function loadExperiments(options = {}) {
   renderGroupOverview();
   const searchInput = document.getElementById('search');
   applySearch(searchInput ? searchInput.value : '');
-  showWelcome();
+  const group = getSelectedGroup();
+  if (group && group.experiments.length === 1) {
+    await selectExperiment(group.experiments[0].id, { cacheBust: !!options.cacheBust });
+  } else if (group) {
+    const welcome = document.getElementById('welcome');
+    const details = document.getElementById('experiment-details');
+    if (welcome) welcome.classList.add('hidden');
+    if (details) details.classList.add('hidden');
+  } else {
+    showWelcome();
+  }
 }
 
 async function forceRefreshViewer() {
@@ -1034,52 +1397,81 @@ async function forceRefreshViewer() {
 
 function buildCards(metrics) {
   const cards = document.getElementById('metric-cards');
+  if (!cards) return;
   cards.innerHTML = '';
   const detection = metrics.detection?.summary;
   const segmentation = metrics.segmentation?.summary;
   const classification = metrics.classification?.summary;
-  const tf = metrics.trajectory_filter?.summary;
-  const entries = [];
-  if (detection) {
-    entries.push({ label: 'Detection IoU', value: formatPercentWithStd(detection.iou_mean, detection.iou_std) });
-    entries.push({ label: 'Detection FPS', value: formatWithStd(detection.fps || detection.fps_mean, detection.fps_std) });
-  }
-  if (SHOW_LOCALIZATION_DEBUG && tf) {
-    const beforeJ = tf.before?.jitter_cx;
-    const afterJ = tf.after?.jitter_cx;
-    if (beforeJ != null && afterJ != null) {
-      const reduction = ((1 - afterJ / (beforeJ || 1)) * 100).toFixed(1);
-      entries.push({ label: 'Jitter 降低', value: `${reduction}%` });
-    }
-    const afterStab = tf.after?.area_stability;
-    if (afterStab != null) {
-      entries.push({ label: 'Area Stability', value: formatPercent(afterStab) });
-    }
-  }
-  if (segmentation) {
-    entries.push({ label: 'Seg Dice', value: formatPercentWithStd(segmentation.dice_mean, segmentation.dice_std) });
-    entries.push({ label: 'Seg FPS', value: formatWithStd(segmentation.fps_mean, segmentation.fps_std) });
-  }
-  if (classification) {
-    entries.push({ label: 'Cls Accuracy', value: formatPercent(classification.accuracy) });
-    entries.push({ label: 'Cls F1', value: formatPercent(classification.f1_positive) });
-    const aucVal = classification.roc_auc;
-    entries.push({ label: 'Cls ROC AUC', value: (aucVal !== undefined && aucVal !== null) ? formatNumber(aucVal, 4) : 'N/A' });
-    entries.push({ label: 'Cls Brier', value: formatNumber(classification.brier_score, 4) });
-  }
-  entries.forEach((item) => {
-    const div = document.createElement('div');
-    div.className = 'card';
-    div.innerHTML = `<h4>${item.label}</h4><span>${item.value}</span>`;
-    cards.appendChild(div);
+
+  const groups = [
+    {
+      title: 'Detection',
+      intent: 'Can the ROI be found reliably?',
+      primaryLabel: 'IoU',
+      primaryValue: detection ? formatPercentWithStd(detection.iou_mean, detection.iou_std) : 'N/A',
+      rows: [
+        { label: 'Center error', value: detection ? formatWithStd(detection.ce_mean, detection.ce_std) : 'N/A' },
+        { label: 'Success @0.5', value: detection ? formatPercentWithStd(detection.success_rate_50, detection.success_rate_50_std) : 'N/A' },
+        { label: 'ROI fallback (eval)', value: detection ? formatPercentWithCount(detection.roi_eval_fallback_rate, detection.roi_eval_fallback_frames, detection.roi_eval_total_frames) : 'N/A' },
+        { label: 'ROI fallback (all)', value: detection ? formatPercentWithCount(detection.roi_all_fallback_rate, detection.roi_all_fallback_frames, detection.roi_all_total_frames) : 'N/A' },
+        { label: 'FPS', value: detection ? formatWithStd(detection.fps || detection.fps_mean, detection.fps_std) : 'N/A' },
+      ],
+    },
+    {
+      title: 'Segmentation',
+      intent: 'How cleanly is the nerve mask recovered?',
+      primaryLabel: 'Dice',
+      primaryValue: segmentation ? formatPercentWithStd(segmentation.dice_mean, segmentation.dice_std) : 'N/A',
+      rows: [
+        { label: 'IoU', value: segmentation ? formatPercentWithStd(segmentation.iou_mean, segmentation.iou_std) : 'N/A' },
+        { label: 'Centroid error', value: segmentation ? formatWithStd(segmentation.centroid_mean, segmentation.centroid_std) : 'N/A' },
+        { label: 'FPS', value: segmentation ? formatWithStd(segmentation.fps_mean, segmentation.fps_std) : 'N/A' },
+      ],
+    },
+    {
+      title: 'Classification',
+      intent: 'How well does the final decision separate classes?',
+      primaryLabel: 'Accuracy',
+      primaryValue: classification ? formatPercentWithStd(classification.accuracy, classification.accuracy_std) : 'N/A',
+      rows: [
+        { label: 'Sensitivity', value: classification ? formatPercentWithStd(classification.recall_positive, classification.recall_positive_std) : 'N/A' },
+        { label: 'Specificity', value: classification ? formatPercentWithStd(classification.specificity, classification.specificity_std) : 'N/A' },
+        { label: 'ROC AUC', value: classification ? formatWithStd(classification.roc_auc, classification.roc_auc_std, 4) : 'N/A' },
+      ],
+    },
+  ];
+
+  const fragment = document.createDocumentFragment();
+  groups.forEach((group) => {
+    const div = document.createElement('section');
+    div.className = 'insight-card';
+    const rows = group.rows
+      .map((row) => `<div class="insight-row"><span>${row.label}</span><strong>${row.value}</strong></div>`)
+      .join('');
+    div.innerHTML = `
+      <div class="insight-card-head">
+        <div>
+          <h4>${group.title}</h4>
+          <p>${group.intent}</p>
+        </div>
+      </div>
+      <div class="insight-primary">
+        <span>${group.primaryLabel}</span>
+        <strong>${group.primaryValue}</strong>
+      </div>
+      <div class="insight-rows">${rows}</div>
+    `;
+    fragment.appendChild(div);
   });
+  cards.appendChild(fragment);
 }
+
 
 function clearVisuals() {
   const det = document.getElementById('detection-gallery');
   const seg = document.getElementById('segmentation-gallery');
-  if (det) det.innerHTML = '<p>聚合視圖不提供可視化，請選擇 fold 查看。</p>';
-  if (seg) seg.innerHTML = '<p>聚合視圖不提供可視化，請選擇 fold 查看。</p>';
+  if (det) det.innerHTML = '<p class="hint">Select a concrete experiment or LOSO fold to view detection assets.</p>';
+  if (seg) seg.innerHTML = '<p class="hint">Select a concrete experiment or LOSO fold to view segmentation assets.</p>';
 }
 
 function clearPerVideoTablesAndCharts() {
@@ -1089,41 +1481,35 @@ function clearPerVideoTablesAndCharts() {
   state.segmentationChart = buildChart('segmentation-chart', state.segmentationChart, [], []);
 }
 
+
 async function renderDetailSections(payload, expIdForAssets, options = {}) {
   const cacheBust = !!options.cacheBust;
-  // Keep track of which experiment id owns the currently displayed visuals.
   state.assetExpId = expIdForAssets || null;
 
   const detectionRows = payload.detection?.per_video || [];
   const segmentationRows = payload.segmentation?.per_video || [];
 
-  // Diagnostic logging — helps debug "無資料" issues in detection/segmentation tables
-  if (detectionRows.length === 0) {
-    console.warn('[Viewer] detection per_video is empty.', 'payload.detection:', payload.detection);
-  } else {
-    console.log(`[Viewer] Rendering ${detectionRows.length} detection per_video rows.`);
-  }
-
   buildTable('detection-table', detectionRows, [
-    { label: 'Video', format: (row) => row.video },
-    { label: 'IoU (μ ± σ)', format: (row) => formatPercentWithStd(row.metrics?.iou_mean, row.metrics?.iou_std) },
+    { label: 'Video', format: (row) => escapeHtml(row.video) },
+    { label: 'IoU (mean +/- sd)', format: (row) => formatPercentWithStd(row.metrics?.iou_mean, row.metrics?.iou_std) },
     { label: 'Center Err (px)', format: (row) => formatWithStd(row.metrics?.ce_mean, row.metrics?.ce_std) },
     { label: 'SR@0.5', format: (row) => formatPercent(row.metrics?.success_rate_50) },
-    { label: 'ROI Fallback', format: (row) => formatPercent(row.metrics?.roi_fallback_rate) }
+    { label: 'ROI Fallback (Eval frames)', format: (row) => formatPercentWithCount(row.metrics?.roi_eval_fallback_rate, row.metrics?.roi_eval_fallback_frames, row.metrics?.roi_eval_total_frames) },
+    { label: 'ROI Fallback (All frames)', format: (row) => formatPercentWithCount(row.metrics?.roi_all_fallback_rate, row.metrics?.roi_all_fallback_frames, row.metrics?.roi_all_total_frames) }
   ]);
 
   buildTable('segmentation-table', segmentationRows, [
-    { label: 'Video', format: (row) => row.video },
-    { label: 'Dice (μ ± σ)', format: (row) => formatPercentWithStd(row.metrics?.dice_mean, row.metrics?.dice_std) },
-    { label: 'IoU (μ ± σ)', format: (row) => formatPercentWithStd(row.metrics?.iou_mean, row.metrics?.iou_std) },
+    { label: 'Video', format: (row) => escapeHtml(row.video) },
+    { label: 'Dice (mean +/- sd)', format: (row) => formatPercentWithStd(row.metrics?.dice_mean, row.metrics?.dice_std) },
+    { label: 'IoU (mean +/- sd)', format: (row) => formatPercentWithStd(row.metrics?.iou_mean, row.metrics?.iou_std) },
     { label: 'Centroid (px)', format: (row) => formatWithStd(row.metrics?.centroid_mean, row.metrics?.centroid_std) }
   ]);
 
   state.detectionChart = buildChart('detection-chart', state.detectionChart, detectionRows, [
-    { key: 'iou_mean', label: 'IoU', color: '#6aa5ff', percent: true },
-    { key: 'success_rate_50', label: 'SR@0.5', color: '#f8c146', percent: true },
-    { key: 'success_rate_75', label: 'SR@0.75', color: '#bd93f9', percent: true },
-    { key: 'ce_mean', label: 'Center Err (pix)', color: '#66dfc5', axisId: 'y1' }
+    { key: 'iou_mean', label: 'IoU', color: '#2563eb', percent: true },
+    { key: 'success_rate_50', label: 'SR@0.5', color: '#b45309', percent: true },
+    { key: 'success_rate_75', label: 'SR@0.75', color: '#7c3aed', percent: true },
+    { key: 'ce_mean', label: 'Center Err (px)', color: '#0f766e', axisId: 'y1' }
   ], {
     axes: {
       y: { percent: true, percentDigits: 2 },
@@ -1132,9 +1518,9 @@ async function renderDetailSections(payload, expIdForAssets, options = {}) {
   });
 
   state.segmentationChart = buildChart('segmentation-chart', state.segmentationChart, segmentationRows, [
-    { key: 'dice_mean', label: 'Dice', color: '#66dfc5', percent: true },
-    { key: 'iou_mean', label: 'IoU', color: '#bd93f9', percent: true },
-    { key: 'centroid_mean', label: 'Centroid', color: '#ff8ba7', axisId: 'y1' }
+    { key: 'dice_mean', label: 'Dice', color: '#0f766e', percent: true },
+    { key: 'iou_mean', label: 'IoU', color: '#7c3aed', percent: true },
+    { key: 'centroid_mean', label: 'Centroid', color: '#be123c', axisId: 'y1' }
   ], {
     axes: {
       y: { percent: true, percentDigits: 2 },
@@ -1147,11 +1533,21 @@ async function renderDetailSections(payload, expIdForAssets, options = {}) {
     return;
   }
 
-  await loadGallery('detection-gallery', expIdForAssets, state.detectionCategory, { cacheBust });
-  await loadGallery('segmentation-gallery', expIdForAssets, state.segmentationCategory, { cacheBust });
-  renderVisualTabs('detection-gallery', 'detectionCategory');
-  renderVisualTabs('segmentation-gallery', 'segmentationCategory');
+  const det = document.getElementById('detection-gallery');
+  const seg = document.getElementById('segmentation-gallery');
+  if (det) det.innerHTML = '<p class="hint">Loading detection visuals...</p>';
+  if (seg) seg.innerHTML = '<p class="hint">Loading segmentation visuals...</p>';
+  defer(() => {
+    Promise.all([
+      loadGallery('detection-gallery', expIdForAssets, state.detectionCategory, { cacheBust }),
+      loadGallery('segmentation-gallery', expIdForAssets, state.segmentationCategory, { cacheBust }),
+    ]).then(() => {
+      renderVisualTabs('detection-gallery', 'detectionCategory');
+      renderVisualTabs('segmentation-gallery', 'segmentationCategory');
+    }).catch((err) => console.warn('Visual loading failed:', err));
+  });
 }
+
 
 async function renderExperimentPayload(payload, expIdForAssets, viewLabel, options = {}) {
   document.getElementById('exp-name').textContent = payload.experiment?.name || viewLabel || expIdForAssets || '';
@@ -1163,7 +1559,7 @@ async function renderExperimentPayload(payload, expIdForAssets, viewLabel, optio
   try { buildCards(payload); } catch (e) { console.error('[Viewer] buildCards error:', e); }
   try {
     const detTitle = document.querySelector('#detection-summary-table')?.closest('div')?.querySelector('h3');
-    if (detTitle) detTitle.textContent = 'Detection 彙總';
+    if (detTitle) detTitle.textContent = 'Detection summary';
   } catch (e) { console.error('[Viewer] detection title error:', e); }
   try { renderSummaryTable('detection-summary-table', payload.detection?.summary, DETECTION_SUMMARY_FIELDS); } catch (e) { console.error('[Viewer] detection summary error:', e); }
   try { renderSummaryTable('segmentation-summary-table', payload.segmentation?.summary, SEGMENTATION_SUMMARY_FIELDS); } catch (e) { console.error('[Viewer] segmentation summary error:', e); }
@@ -1238,6 +1634,45 @@ function normalizeClassificationPredictions(predictions) {
     });
 }
 
+function computeRocAucFromPredictions(predictions) {
+  const points = [];
+  (predictions || []).forEach((item) => {
+    const prob = clamp01(item?.prob_positive);
+    if (prob === null) return;
+    if (item?.label_true === null || item?.label_true === undefined) return;
+    const truthRaw = Number(item.label_true);
+    if (!Number.isFinite(truthRaw)) return;
+    points.push({ prob, truth: truthRaw === 1 ? 1 : 0 });
+  });
+
+  if (points.length < 2) return null;
+  const nPos = points.reduce((sum, row) => sum + (row.truth === 1 ? 1 : 0), 0);
+  const nNeg = points.length - nPos;
+  if (nPos <= 0 || nNeg <= 0) return null;
+
+  // Mann-Whitney U equivalent with tie-aware average ranks.
+  const sorted = points.slice().sort((a, b) => a.prob - b.prob);
+  let sumPosRanks = 0;
+  let rankStart = 1;
+  for (let i = 0; i < sorted.length; ) {
+    let j = i + 1;
+    while (j < sorted.length && Math.abs(sorted[j].prob - sorted[i].prob) <= 1e-12) {
+      j += 1;
+    }
+    const count = j - i;
+    const avgRank = rankStart + ((count - 1) / 2);
+    for (let k = i; k < j; k += 1) {
+      if (sorted[k].truth === 1) sumPosRanks += avgRank;
+    }
+    rankStart += count;
+    i = j;
+  }
+
+  const auc = (sumPosRanks - ((nPos * (nPos + 1)) / 2)) / (nPos * nNeg);
+  if (!Number.isFinite(auc)) return null;
+  return Math.max(0, Math.min(1, auc));
+}
+
 function classificationMetricsAtThreshold(rows, threshold) {
   let tp = 0;
   let fp = 0;
@@ -1282,6 +1717,7 @@ function suggestClassificationThreshold(predictions) {
   };
 }
 
+
 function renderClassificationThresholdSuggestion(predictions, summary) {
   const panel = document.getElementById('classification-threshold-panel');
   const basis = document.getElementById('classification-threshold-basis');
@@ -1296,10 +1732,7 @@ function renderClassificationThresholdSuggestion(predictions, summary) {
   const globalRecall = document.getElementById('classification-threshold-global-recall');
   const globalF1 = document.getElementById('classification-threshold-global-f1');
   const note = document.getElementById('classification-threshold-note');
-  if (
-    !panel || !basis || !value || !sample || !acc || !precision || !recall || !f1 || !note
-    || !globalAcc || !globalPrecision || !globalRecall || !globalF1
-  ) return;
+  if (!panel || !basis || !value || !sample || !acc || !precision || !recall || !f1 || !note || !globalAcc || !globalPrecision || !globalRecall || !globalF1) return;
 
   const rows = normalizeClassificationPredictions(predictions);
   const suggestion = suggestClassificationThreshold(predictions);
@@ -1309,7 +1742,6 @@ function renderClassificationThresholdSuggestion(predictions, summary) {
   }
   panel.classList.remove('hidden');
 
-  // ── 訓練時使用的 Youden / fixed 閾值 ────────────────────────────────────
   const actualRow = document.getElementById('classification-threshold-actual-row');
   const actualBadge = document.getElementById('classification-threshold-actual-method-badge');
   const actualValue = document.getElementById('classification-threshold-actual-value');
@@ -1327,14 +1759,14 @@ function renderClassificationThresholdSuggestion(predictions, summary) {
   if (actualRow && trainThreshold != null) {
     actualRow.classList.remove('hidden');
     if (actualBadge) {
-      actualBadge.textContent = trainMethod === 'youden' ? "Youden's Index (LOO)" : (trainMethod === 'fixed' ? 'Fixed' : trainMethod || '');
+      actualBadge.textContent = trainMethod === 'youden' ? "Youden's Index (LOO)" : (trainMethod === 'fixed' ? 'Fixed' : trainMethod || 'Training');
       actualBadge.className = 'threshold-method-badge threshold-method-' + (trainMethod || 'fixed');
     }
     if (actualValue) actualValue.textContent = Number(trainThreshold).toFixed(3);
     if (actualJ) {
       const jStr = youdenJ != null ? `J = ${Number(youdenJ).toFixed(3)}` : '';
       const looStr = nLoo != null ? `n_loo = ${nLoo}` : '';
-      actualJ.textContent = [jStr, looStr].filter(Boolean).join('  ·  ');
+      actualJ.textContent = [jStr, looStr].filter(Boolean).join(' | ');
     }
     if (rows.length) {
       const m = classificationMetricsAtThreshold(rows, trainThreshold);
@@ -1347,20 +1779,18 @@ function renderClassificationThresholdSuggestion(predictions, summary) {
     actualRow.classList.add('hidden');
   }
 
-  // ── 事後 Max-F1 建議 ────────────────────────────────────────────────────
   if (!suggestion) {
     basis.textContent = '';
     return;
   }
   basis.textContent = `${suggestion.rowCount} predictions`;
   value.textContent = Number(suggestion.best.threshold).toFixed(3);
-  sample.textContent = `Max-F1`;
+  sample.textContent = 'Max-F1 on pooled predictions';
   acc.textContent = formatPercent(suggestion.best.accuracy);
   precision.textContent = formatPercent(suggestion.best.precision);
   recall.textContent = formatPercent(suggestion.best.recall);
   f1.textContent = formatPercent(suggestion.best.f1);
 
-  // Compare note
   const compareThresh = trainThreshold ?? 0.5;
   const baseline = classificationMetricsAtThreshold(rows, compareThresh);
   const globalBaseline = classificationMetricsAtThreshold(rows, 0.5);
@@ -1368,9 +1798,10 @@ function renderClassificationThresholdSuggestion(predictions, summary) {
   globalPrecision.textContent = formatPercent(globalBaseline.precision);
   globalRecall.textContent = formatPercent(globalBaseline.recall);
   globalF1.textContent = formatPercent(globalBaseline.f1);
-  const baseLabel = trainThreshold != null ? `訓練閾值=${Number(trainThreshold).toFixed(3)}` : 'threshold=0.500';
-  note.textContent = `${baseLabel} 時：Acc ${formatPercent(baseline.accuracy)}，Precision ${formatPercent(baseline.precision)}，Recall ${formatPercent(baseline.recall)}，F1 ${formatPercent(baseline.f1)}。以上皆為 pooled predictions 重新切閾值後的結果。`;
+  const baseLabel = trainThreshold != null ? `training threshold ${Number(trainThreshold).toFixed(3)}` : 'threshold 0.500';
+  note.textContent = `${baseLabel}: Acc ${formatPercent(baseline.accuracy)}, Precision ${formatPercent(baseline.precision)}, Recall ${formatPercent(baseline.recall)}, F1 ${formatPercent(baseline.f1)}.`;
 }
+
 
 function renderTrajectoryFilterSection(tf) {
   const section = document.getElementById('trajectory-filter-section');
@@ -1405,15 +1836,13 @@ function renderTrajectoryFilterSection(tf) {
   ]);
 }
 
+
 function renderClassificationSection(classification) {
   const section = document.getElementById('classification-section');
   const thresholdPanel = document.getElementById('classification-threshold-panel');
   const explain = document.getElementById('classification-summary-explain');
   const stats = document.getElementById('classification-video-stats');
   if (!section) return;
-  // For LOSO aggregate, use combined (summed) data which has integer TP/FP/FN/TN
-  // and overall accuracy computed from all predictions. Fall back to summary for
-  // single experiments.
   const combined = classification?.combined;
   const summary = combined || classification?.summary;
   const predictions = classification?.predictions || [];
@@ -1425,7 +1854,6 @@ function renderClassificationSection(classification) {
     if (thresholdPanel) thresholdPanel.classList.add('hidden');
     if (explain) explain.textContent = '';
     if (stats) stats.textContent = '';
-    // Destroy any lingering chart
     if (state.classificationChart && state.classificationChart.destroy) {
       state.classificationChart.destroy();
       state.classificationChart = null;
@@ -1440,13 +1868,13 @@ function renderClassificationSection(classification) {
   if (stats) {
     const accuracy = videoRows.length ? (correctCount / videoRows.length) : null;
     stats.textContent = videoRows.length
-      ? `影片數：${videoRows.length}，正確：${correctCount}，錯誤：${wrongCount}，影片層級準確率：${formatPercent(accuracy)}`
-      : '沒有可顯示的影片層級預測。';
+      ? `${videoRows.length} videos, ${correctCount} correct, ${wrongCount} wrong, pooled video accuracy ${formatPercent(accuracy)}`
+      : 'No prediction rows available.';
   }
 
-  // Ensure specificity is always available for the summary table, even when
-  // old summary.json files do not explicitly store it.
   const summaryForDisplay = { ...(summary || {}) };
+  const aucFromProb = computeRocAucFromPredictions(predictions);
+  if (aucFromProb !== null && summaryForDisplay.roc_auc_std == null) summaryForDisplay.roc_auc = aucFromProb;
   if (summaryForDisplay.specificity == null) {
     const tn = Number(summaryForDisplay.tn);
     const fp = Number(summaryForDisplay.fp);
@@ -1456,41 +1884,29 @@ function renderClassificationSection(classification) {
   }
 
   if (explain) {
-    const isCombined = Boolean(combined);
     const th = summary?.threshold_used;
-    const method = summary?.threshold_method;
-    const methodText = method ? String(method) : 'unknown';
-    const thText = (th !== null && th !== undefined) ? Number(th).toFixed(3) : 'N/A';
-    if (isCombined) {
-      explain.textContent = `分類彙總使用 LOSO 各 fold 的原始影片預測結果加總（主報告值），不是用單一閾值重算。Threshold 分析區塊則是把 pooled video predictions 以單一閾值重算（例如訓練閾值平均 ${thText}，method=${methodText}，或固定 0.500）。`;
-    } else {
-      explain.textContent = `本實驗主報告值來自 summary.json（訓練/推論流程輸出）。Threshold 分析區塊為同一批影片預測的事後單一閾值重算（訓練閾值 ${thText}，method=${methodText}，或固定 0.500）。`;
-    }
+    const method = summary?.threshold_method || 'unknown';
+    const thText = th !== null && th !== undefined ? Number(th).toFixed(3) : 'N/A';
+    explain.textContent = combined
+      ? `LOSO aggregate shown from pooled fold predictions. Threshold ${thText}, method ${method}.`
+      : (summaryForDisplay.roc_auc_std != null
+        ? `K-fold aggregate shown as fold mean +/- population std. Threshold ${thText}, method ${method}.`
+        : `Single experiment classification summary. Threshold ${thText}, method ${method}.`);
   }
 
-  // Summary table
   renderSummaryTable('classification-summary-table', summaryForDisplay, CLASSIFICATION_SUMMARY_FIELDS);
   renderFeatureImportanceSection(classification?.feature_importance);
   renderClassificationThresholdSuggestion(predictions, summary);
-
-  // Confusion matrix
   renderConfusionMatrix('confusion-matrix', summaryForDisplay);
-
-  // Predictions table
   renderPredictionsTable('classification-predictions-table', predictions);
-
-  // Probability distribution chart
-  state.classificationChart = buildClassificationProbChart(
-    'classification-chart',
-    state.classificationChart,
-    predictions
-  );
+  state.classificationChart = buildClassificationProbChart('classification-chart', state.classificationChart, predictions);
 }
+
+
 
 function renderConfusionMatrix(containerId, summary) {
   const container = document.getElementById(containerId);
   if (!container) return;
-  // Round to integer (guards against LOSO aggregate float averages)
   const tp = Math.round(summary.tp ?? 0);
   const fp = Math.round(summary.fp ?? 0);
   const fn = Math.round(summary.fn ?? 0);
@@ -1498,20 +1914,10 @@ function renderConfusionMatrix(containerId, summary) {
   const total = tp + fp + fn + tn || 1;
   container.innerHTML = `
     <table class="cm-table">
-      <thead>
-        <tr><th></th><th>預測 Positive</th><th>預測 Negative</th></tr>
-      </thead>
+      <thead><tr><th></th><th>Pred positive</th><th>Pred negative</th></tr></thead>
       <tbody>
-        <tr>
-          <th>實際 Positive</th>
-          <td class="cm-tp">${tp} <small>(${(tp / total * 100).toFixed(1)}%)</small></td>
-          <td class="cm-fn">${fn} <small>(${(fn / total * 100).toFixed(1)}%)</small></td>
-        </tr>
-        <tr>
-          <th>實際 Negative</th>
-          <td class="cm-fp">${fp} <small>(${(fp / total * 100).toFixed(1)}%)</small></td>
-          <td class="cm-tn">${tn} <small>(${(tn / total * 100).toFixed(1)}%)</small></td>
-        </tr>
+        <tr><th>True positive</th><td class="cm-tp">${tp}<small>${(tp / total * 100).toFixed(1)}%</small></td><td class="cm-fn">${fn}<small>${(fn / total * 100).toFixed(1)}%</small></td></tr>
+        <tr><th>True negative</th><td class="cm-fp">${fp}<small>${(fp / total * 100).toFixed(1)}%</small></td><td class="cm-tn">${tn}<small>${(tn / total * 100).toFixed(1)}%</small></td></tr>
       </tbody>
     </table>`;
 }
@@ -1521,17 +1927,17 @@ function renderPredictionsTable(tableId, predictions) {
   if (!table) return;
   const rows = normalizeClassificationPredictions(predictions);
   if (!rows.length) {
-    table.innerHTML = '<tr><td>無預測資料</td></tr>';
+    table.innerHTML = '<tr><td>No predictions</td></tr>';
     return;
   }
-  const header = '<tr><th>影片</th><th>真實標籤</th><th>預測標籤</th><th>P(Positive)</th><th>是否正確</th><th>樣本數</th></tr>';
-  const labelMap = { 0: '健康 (0)', 1: '患病 (1)' };
+  const header = '<tr><th>Video</th><th>True</th><th>Pred</th><th>P(Positive)</th><th>Result</th><th>Samples</th></tr>';
+  const labelMap = { 0: 'Negative (0)', 1: 'Positive (1)' };
   const body = rows.map((row) => {
     const correct = row.correct === true;
-    const predLabel = row.label_pred === null || row.label_pred === undefined ? '—' : (labelMap[row.label_pred] ?? row.label_pred);
-    const trueLabel = row.label_true === null || row.label_true === undefined ? '—' : (labelMap[row.label_true] ?? row.label_true);
-    const probText = row.prob_positive === null || row.prob_positive === undefined ? '—' : `${(row.prob_positive * 100).toFixed(1)}%`;
-    const correctText = row.correct === null ? '—' : (correct ? '✓' : '✗');
+    const predLabel = row.label_pred === null || row.label_pred === undefined ? 'N/A' : (labelMap[row.label_pred] ?? row.label_pred);
+    const trueLabel = row.label_true === null || row.label_true === undefined ? 'N/A' : (labelMap[row.label_true] ?? row.label_true);
+    const probText = row.prob_positive === null || row.prob_positive === undefined ? 'N/A' : `${(row.prob_positive * 100).toFixed(1)}%`;
+    const correctText = row.correct === null ? 'N/A' : (correct ? 'Correct' : 'Wrong');
     return `<tr class="${correct ? 'pred-correct' : 'pred-wrong'}">
       <td>${escapeHtml(row.video)}</td>
       <td>${trueLabel}</td>
@@ -1544,16 +1950,23 @@ function renderPredictionsTable(tableId, predictions) {
   table.innerHTML = header + body;
 }
 
+
+
 function renderFeatureImportanceSection(featureImportance) {
+  state.currentFeatureImportance = featureImportance || null;
   const panel = document.getElementById('classification-feature-importance');
   const topTable = document.getElementById('classification-fi-top-table');
   const bottomTable = document.getElementById('classification-fi-bottom-table');
+  const bottomPanel = document.getElementById('classification-fi-bottom-panel');
+  const title = document.getElementById('classification-fi-table-title');
+  const modeControl = document.getElementById('classification-fi-mode');
   const meta = document.getElementById('classification-fi-meta');
   if (!panel || !topTable || !bottomTable || !meta) return;
 
   const topRows = featureImportance?.top || [];
   const bottomRows = featureImportance?.bottom || [];
-  if (!topRows.length && !bottomRows.length) {
+  const allRows = featureImportance?.all || topRows || [];
+  if (!topRows.length && !bottomRows.length && !allRows.length) {
     panel.classList.add('hidden');
     topTable.innerHTML = '';
     bottomTable.innerHTML = '';
@@ -1564,55 +1977,69 @@ function renderFeatureImportanceSection(featureImportance) {
   panel.classList.remove('hidden');
   const metaInfo = featureImportance?.meta || {};
   if (metaInfo.mode === 'loso_mean') {
-    const used = metaInfo.folds_used ?? '—';
-    const total = metaInfo.folds_total ?? '—';
-    meta.textContent = `LOSO 平均特徵重要度（folds used: ${used}/${total}）`;
+    const used = metaInfo.folds_used ?? 'N/A';
+    const total = metaInfo.folds_total ?? 'N/A';
+    meta.textContent = `LOSO mean feature importance, folds used: ${used}/${total}.`;
   } else {
-    meta.textContent = '單次實驗特徵重要度';
+    meta.textContent = 'Single experiment feature importance.';
   }
 
-  const renderRows = (rows) => {
-    const header = '<tr><th>#</th><th>Feature</th><th>Importance</th></tr>';
-    const body = rows.slice(0, 10).map((row, idx) => {
+  if (modeControl) {
+    modeControl.querySelectorAll('button[data-fi-mode]').forEach((button) => {
+      button.classList.toggle('active', button.dataset.fiMode === state.featureImportanceMode);
+    });
+  }
+
+  const renderRows = (rows, limit = null) => {
+    const header = '<tr><th>#</th><th>Feature</th><th>SHAP abs</th><th>Helpful</th></tr>';
+    const selected = limit ? rows.slice(0, limit) : rows;
+    const body = selected.map((row, idx) => {
       const feature = escapeHtml(row?.feature ?? '');
-      const value = Number(row?.importance ?? 0);
-      return `<tr><td>${idx + 1}</td><td>${feature}</td><td>${formatNumber(value, 6)}</td></tr>`;
+      const shapValue = Number(row?.shap ?? row?.importance ?? 0);
+      const helpful = row?.helpful_delta;
+      const helpfulText = helpful === null || helpful === undefined ? 'N/A' : formatNumber(Number(helpful), 6);
+      return `<tr><td>${idx + 1}</td><td>${feature}</td><td>${formatNumber(shapValue, 6)}</td><td>${helpfulText}</td></tr>`;
     }).join('');
-    return header + body;
+    return header + (body || '<tr><td colspan="4">No data</td></tr>');
   };
 
-  topTable.innerHTML = topRows.length ? renderRows(topRows) : '<tr><td>無資料</td></tr>';
-  bottomTable.innerHTML = bottomRows.length ? renderRows(bottomRows) : '<tr><td>無資料</td></tr>';
+  if (state.featureImportanceMode === 'detail') {
+    if (title) title.textContent = `All features (${allRows.length})`;
+    if (bottomPanel) bottomPanel.classList.add('hidden');
+    topTable.innerHTML = allRows.length ? renderRows(allRows, null) : '<tr><td>No data</td></tr>';
+  } else {
+    if (title) title.textContent = 'Top features';
+    if (bottomPanel) bottomPanel.classList.remove('hidden');
+    topTable.innerHTML = topRows.length ? renderRows(topRows, 10) : '<tr><td>No data</td></tr>';
+    bottomTable.innerHTML = bottomRows.length ? renderRows(bottomRows, 10) : '<tr><td>No data</td></tr>';
+  }
 }
+
 
 function buildClassificationProbChart(canvasId, chartRef, predictions) {
   const canvas = document.getElementById(canvasId);
-  if (chartRef && chartRef.destroy) {
-    chartRef.destroy();
-  }
+  if (chartRef && chartRef.destroy) chartRef.destroy();
   const rows = normalizeClassificationPredictions(predictions);
-  if (!rows.length) return null;
+  if (!canvas || !rows.length) return null;
   if (!hasChartJs()) {
     console.warn('[Viewer] Chart.js not available; skip classification probability chart.');
     return null;
   }
 
-  const labels = rows.map((row) => row.video);
-  const probs = rows.map((row) => (row.prob_positive === null ? null : row.prob_positive * 100));
-  const colors = rows.map((row) => row.correct === false ? '#ff6b6b' : '#51cf66');
+  const chartRows = downsampleRows(rows, CHART_POINT_LIMIT);
+  const labels = chartRows.map((row) => truncateMiddle(row.video, 44));
+  const probs = chartRows.map((row) => (row.prob_positive === null ? null : row.prob_positive * 100));
+  const colors = chartRows.map((row) => row.correct === false ? '#be123c' : '#15803d');
 
   return new Chart(canvas, {
     type: 'bar',
     data: {
       labels,
-      datasets: [{
-        label: 'P(Positive) %',
-        data: probs,
-        backgroundColor: colors,
-        borderRadius: 4,
-      }]
+      datasets: [{ label: 'P(Positive) %', data: probs, backgroundColor: colors, borderRadius: 4 }]
     },
     options: {
+      animation: false,
+      normalized: true,
       responsive: true,
       plugins: {
         legend: { display: false },
@@ -1620,71 +2047,67 @@ function buildClassificationProbChart(canvasId, chartRef, predictions) {
           callbacks: {
             label: (ctx) => `P(Positive): ${ctx.parsed.y.toFixed(1)}%`,
             afterLabel: (ctx) => {
-              const row = rows[ctx.dataIndex];
-              const trueLabel = row.label_true === 1 ? '患病' : '健康';
-              const predLabel = row.label_pred === 1 ? '患病' : '健康';
-              const correct = row.correct ? '正確' : '錯誤';
-              return `影片：${row.video}\nTrue: ${trueLabel} | Pred: ${predLabel} | ${correct}`;
+              const row = chartRows[ctx.dataIndex];
+              const trueLabel = row.label_true === 1 ? 'Positive' : 'Negative';
+              const predLabel = row.label_pred === 1 ? 'Positive' : 'Negative';
+              const correct = row.correct ? 'Correct' : 'Wrong';
+              return `${row.video}\nTrue: ${trueLabel} | Pred: ${predLabel} | ${correct}`;
             }
           }
-        },
-        annotation: undefined,
+        }
       },
       scales: {
-        y: {
-          beginAtZero: true,
-          max: 100,
-          ticks: { callback: (v) => `${v}%` },
-          title: { display: true, text: '預測機率 (%)' }
-        },
-        x: {
-          title: { display: true, text: '影片' }
-        }
+        y: { beginAtZero: true, max: 100, ticks: { callback: (v) => `${v}%` }, title: { display: true, text: 'Positive probability (%)' } },
+        x: { ticks: { autoSkip: true, maxRotation: 0 }, title: { display: true, text: 'Video' } }
       }
     }
   });
 }
 
+
 function buildTable(el, rows, columns) {
   const table = document.getElementById(el);
+  if (!table) return;
   if (!rows || rows.length === 0) {
-    table.innerHTML = '<tr><td>無資料</td></tr>';
+    table.innerHTML = '<tr><td>No data</td></tr>';
     return;
   }
-  const thead = '<tr>' + columns.map((c) => `<th>${c.label}</th>`).join('') + '</tr>';
-  const tbody = rows
-    .map((row) => {
-      const cells = columns.map((col) => `<td>${col.format(row)}</td>`).join('');
-      return `<tr>${cells}</tr>`;
-    })
-    .join('');
-  table.innerHTML = thead + tbody;
+  const thead = '<tr>' + columns.map((c) => `<th>${escapeHtml(c.label)}</th>`).join('') + '</tr>';
+  const bodyRows = rows.map((row) => {
+    const cells = columns.map((col) => `<td>${col.format(row)}</td>`).join('');
+    return `<tr>${cells}</tr>`;
+  });
+  table.innerHTML = thead + bodyRows.join('');
 }
 
 function renderSummaryTable(tableId, summary, fields) {
   const table = document.getElementById(tableId);
   if (!table) return;
   if (!summary) {
-    table.innerHTML = '<tr><td>無資料</td></tr>';
+    table.innerHTML = '<tr><td>No data</td></tr>';
     return;
   }
   const rows = fields
     .map((field) => {
-      const value = summary[field.key];
+      const value = summaryMetricValue(summary, field.key);
       if (value == null && !field.allowNull) return '';
       if (value == null) {
-        return `<tr><th>${field.label}</th><td>N/A</td></tr>`;
+        return `<tr><th>${escapeHtml(field.label)}</th><td>N/A</td></tr>`;
       }
-      const std = field.std ? summary[field.std] : undefined;
-      const formatted = field.percent
-        ? formatPercentWithStd(value, std)
-        : formatWithStd(value, std, field.decimals ?? 3);
-      return `<tr><th>${field.label}</th><td>${formatted}</td></tr>`;
+      const std = summaryMetricStd(summary, field);
+      const formatted = field.percent && field.numerator && field.denominator
+        ? formatPercentWithCount(value, summary[field.numerator], summary[field.denominator])
+        : field.percent
+          ? formatPercentWithStd(value, std)
+          : formatWithStd(value, std, field.decimals ?? 3);
+      return `<tr><th>${escapeHtml(field.label)}</th><td>${formatted}</td></tr>`;
     })
     .filter(Boolean)
     .join('');
-  table.innerHTML = rows;
+  table.innerHTML = rows || '<tr><td>No displayable values</td></tr>';
 }
+
+
 
 function renderGroupSummaryChart(canvasId, experiments, sectionKey, fields, chartRefKey) {
   const canvas = document.getElementById(canvasId);
@@ -1695,7 +2118,7 @@ function renderGroupSummaryChart(canvasId, experiments, sectionKey, fields, char
     state[chartRefKey].destroy();
     state[chartRefKey] = null;
   }
-  const validExperiments = experiments.filter((exp) => exp.preview?.[sectionKey]);
+  const validExperiments = downsampleRows((experiments || []).filter((exp) => exp.preview?.[sectionKey]), CHART_POINT_LIMIT);
   if (!validExperiments.length) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     return;
@@ -1705,20 +2128,20 @@ function renderGroupSummaryChart(canvasId, experiments, sectionKey, fields, char
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     return;
   }
-  const labels = validExperiments.map((exp) => exp.name);
+  const labels = validExperiments.map((exp) => truncateMiddle(exp.name, 42));
   const chartFields = fields.filter((f) => !f.chartExclude);
   const datasets = chartFields.map((field, idx) => {
     const color = SUMMARY_COLORS[idx % SUMMARY_COLORS.length];
     const stdValues = labels.map((_, i) => {
       const exp = validExperiments[i];
-      const rawStd = field.std ? exp.preview?.[sectionKey]?.[field.std] ?? null : null;
+      const rawStd = summaryMetricStd(exp.preview?.[sectionKey], field) ?? null;
       if (rawStd === null || rawStd === undefined) return rawStd;
       return field.percent ? rawStd * 100 : rawStd;
     });
     return {
       label: field.label,
       data: labels.map((_, i) => {
-        const val = validExperiments[i].preview?.[sectionKey]?.[field.key] ?? null;
+        const val = summaryMetricValue(validExperiments[i].preview?.[sectionKey], field.key) ?? null;
         if (val === null || val === undefined) return val;
         return field.percent ? val * 100 : val;
       }),
@@ -1732,9 +2155,11 @@ function renderGroupSummaryChart(canvasId, experiments, sectionKey, fields, char
     type: 'bar',
     data: { labels, datasets },
     options: {
+      animation: false,
+      normalized: true,
       responsive: true,
       plugins: {
-        legend: { position: 'bottom' },
+        legend: { position: 'bottom', labels: { boxWidth: 10, usePointStyle: true } },
         tooltip: {
           callbacks: {
             label: (context) => {
@@ -1743,12 +2168,12 @@ function renderGroupSummaryChart(canvasId, experiments, sectionKey, fields, char
               const std = stdArray ? stdArray[context.dataIndex] : null;
               if (context.dataset.percent) {
                 if (std !== null && std !== undefined) {
-                  return `${context.dataset.label}: ${formatPercentValue(value, 2)} ± ${formatPercentValue(std, 2)}`;
+                  return `${context.dataset.label}: ${formatPercentValue(value, 2)} +/- ${formatPercentValue(std, 2)}`;
                 }
                 return `${context.dataset.label}: ${formatPercentValue(value, 2)}`;
               }
               if (std !== null && std !== undefined) {
-                return `${context.dataset.label}: ${formatNumber(value)} ± ${formatNumber(std)}`;
+                return `${context.dataset.label}: ${formatNumber(value)} +/- ${formatNumber(std)}`;
               }
               return `${context.dataset.label}: ${formatNumber(value)}`;
             }
@@ -1756,27 +2181,31 @@ function renderGroupSummaryChart(canvasId, experiments, sectionKey, fields, char
         }
       },
       scales: {
+        x: { ticks: { autoSkip: true, maxRotation: 0 } },
         y: { beginAtZero: true }
       }
     }
   });
 }
 
+
+
 function buildChart(ctxId, chartRef, rows, metricKeys, options = {}) {
-  const ctx = document.getElementById(ctxId);
+  const canvas = document.getElementById(ctxId);
   if (chartRef && chartRef.destroy) {
     chartRef.destroy();
   }
-  if (!rows || rows.length === 0) {
+  if (!canvas || !rows || rows.length === 0) {
     return null;
   }
   if (!hasChartJs()) {
     console.warn('[Viewer] Chart.js not available; skip chart render.');
     return null;
   }
-  const labels = rows.map((r) => r.video);
+  const chartRows = downsampleRows(rows, CHART_POINT_LIMIT);
+  const labels = chartRows.map((r) => truncateMiddle(r.video, 44));
   const datasets = metricKeys.map((metric) => {
-    const values = rows.map((row) => {
+    const values = chartRows.map((row) => {
       const raw = row.metrics?.[metric.key];
       if (raw === null || raw === undefined) return null;
       return metric.percent ? raw * 100 : raw;
@@ -1786,10 +2215,11 @@ function buildChart(ctxId, chartRef, rows, metricKeys, options = {}) {
       data: values,
       borderColor: metric.color,
       backgroundColor: metric.color,
-      tension: 0.3,
+      tension: 0.22,
       fill: false,
       yAxisID: metric.axisId || 'y',
-      percent: !!metric.percent
+      percent: !!metric.percent,
+      pointRadius: chartRows.length > 80 ? 0 : 2,
     };
   });
   const axisOptions = options.axes || {};
@@ -1797,9 +2227,7 @@ function buildChart(ctxId, chartRef, rows, metricKeys, options = {}) {
     ...datasets.map((d) => d.yAxisID || 'y'),
     ...Object.keys(axisOptions)
   ]);
-  if (!axisIds.size) {
-    axisIds.add('y');
-  }
+  if (!axisIds.size) axisIds.add('y');
   const scales = {};
   axisIds.forEach((axisId) => {
     const axisConfig = axisOptions[axisId] || {};
@@ -1813,29 +2241,26 @@ function buildChart(ctxId, chartRef, rows, metricKeys, options = {}) {
       const digits = axisConfig.percentDigits ?? 0;
       config.ticks = config.ticks || {};
       const originalCallback = config.ticks.callback;
-      config.ticks.callback = (val) => {
-        const formatted = formatPercentValue(val, digits);
-        return originalCallback ? originalCallback(val) : formatted;
-      };
+      config.ticks.callback = (val) => originalCallback ? originalCallback(val) : formatPercentValue(val, digits);
     }
     scales[axisId] = config;
   });
-  if (!scales.y) {
-    scales.y = { beginAtZero: true };
-  }
-  return new Chart(ctx, {
+  if (!scales.y) scales.y = { beginAtZero: true };
+  return new Chart(canvas, {
     type: 'line',
     data: { labels, datasets },
     options: {
+      animation: false,
+      normalized: true,
       responsive: true,
       plugins: {
-        legend: { position: 'bottom' },
+        legend: { position: 'bottom', labels: { boxWidth: 10, usePointStyle: true } },
         tooltip: {
           callbacks: {
             label: (context) => {
               const value = context.parsed.y;
               if (value === null || value === undefined) {
-                return `${context.dataset.label}: —`;
+                return `${context.dataset.label}: N/A`;
               }
               if (context.dataset.percent) {
                 return `${context.dataset.label}: ${formatPercentValue(value, 2)}`;
@@ -1850,6 +2275,7 @@ function buildChart(ctxId, chartRef, rows, metricKeys, options = {}) {
     }
   });
 }
+
 
 function renderVisualTabs(galleryId, categoryStateKey) {
   const gallery = document.getElementById(galleryId);
@@ -1904,7 +2330,7 @@ const RESERVED_GALLERY_SEGMENTS = [
 ];
 
 function deriveGalleryGroup(label) {
-  if (!label) return '未命名';
+  if (!label) return 'Unnamed';
   const parts = label.split('/');
   if (parts.length <= 1) return label;
   const folders = parts.slice(0, -1);
@@ -1916,76 +2342,79 @@ function deriveGalleryGroup(label) {
       return segment;
     }
   }
-  return folders[folders.length - 1] || '未命名';
+  return folders[folders.length - 1] || 'Unnamed';
 }
+
 
 async function loadGallery(galleryId, expId, category, options = {}) {
   const gallery = document.getElementById(galleryId);
-  gallery.innerHTML = '讀取中…';
+  if (!gallery) return;
+  gallery.innerHTML = '<p class="hint">Loading visuals...</p>';
   try {
-    const params = new URLSearchParams({ exp_id: expId, category });
+    const params = new URLSearchParams({ exp_id: expId, category, limit: String(GALLERY_ITEM_LIMIT) });
     const data = await fetchJSON(`/api/experiments/visuals?${params.toString()}`, { cacheBust: !!options.cacheBust });
+    if (state.assetExpId && expId !== state.assetExpId) return;
     if (!data.items.length) {
-      gallery.innerHTML = '<p>沒有可用的影像。</p>';
+      gallery.innerHTML = '<p class="hint">No visuals available.</p>';
       return;
     }
     const grouped = new Map();
     data.items.forEach((item) => {
       const groupName = deriveGalleryGroup(item.label);
-      if (!grouped.has(groupName)) {
-        grouped.set(groupName, []);
-      }
+      if (!grouped.has(groupName)) grouped.set(groupName, []);
       grouped.get(groupName).push(item);
     });
     const entries = Array.from(grouped.entries());
     if (!entries.length) {
-      gallery.innerHTML = '<p>沒有可用的影像。</p>';
+      gallery.innerHTML = '<p class="hint">No visuals available.</p>';
       return;
     }
-    gallery.innerHTML = '';
+
+    gallery.textContent = '';
     const nav = document.createElement('div');
     nav.className = 'gallery-nav';
     const groupsContainer = document.createElement('div');
     groupsContainer.className = 'gallery-groups';
-    gallery.appendChild(nav);
-    gallery.appendChild(groupsContainer);
+    const navFrag = document.createDocumentFragment();
+    const groupFrag = document.createDocumentFragment();
+    let renderedTotal = 0;
+
     entries.forEach(([groupName, items], idx) => {
       const groupId = `${galleryId}-${slugify(groupName)}`;
       const button = document.createElement('button');
       button.type = 'button';
       button.textContent = groupName;
-      if (idx === 0) {
-        button.classList.add('active');
-      }
+      if (idx === 0) button.classList.add('active');
       button.addEventListener('click', () => {
         nav.querySelectorAll('button').forEach((btn) => btn.classList.remove('active'));
         button.classList.add('active');
         const target = groupsContainer.querySelector(`[data-group-id="${groupId}"]`);
-        if (target) {
-          target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-        }
+        if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
       });
-      nav.appendChild(button);
+      navFrag.appendChild(button);
 
       const block = document.createElement('div');
       block.className = 'gallery-group';
       block.dataset.groupId = groupId;
       const heading = document.createElement('h4');
-      heading.textContent = groupName;
+      const visibleItems = items.slice(0, Math.max(0, GALLERY_ITEM_LIMIT - renderedTotal));
+      heading.textContent = `${groupName} (${visibleItems.length}/${items.length})`;
       block.appendChild(heading);
       const grid = document.createElement('div');
       grid.className = 'gallery-group-grid';
-      items.forEach((item) => {
+      visibleItems.forEach((item) => {
+        renderedTotal += 1;
         const figure = document.createElement('figure');
         const link = document.createElement('a');
         link.href = item.url;
         link.target = '_blank';
         link.rel = 'noopener noreferrer';
-        link.title = '點擊於新分頁檢視原始圖';
+        link.title = 'Open visual';
         const img = document.createElement('img');
         img.src = item.url;
-        img.alt = 'visual';
+        img.alt = item.label || 'visual';
         img.loading = 'lazy';
+        img.decoding = 'async';
         link.appendChild(img);
         figure.appendChild(link);
         const caption = document.createElement('figcaption');
@@ -1993,259 +2422,33 @@ async function loadGallery(galleryId, expId, category, options = {}) {
         if (item.ce_px !== null && item.ce_px !== undefined) {
           lines.push(`CE: ${formatNumber(item.ce_px, 2)} px`);
         }
-        caption.textContent = lines.join('\n');
+        caption.textContent = lines.filter(Boolean).join('\n');
         figure.appendChild(caption);
         grid.appendChild(figure);
       });
+      if (!visibleItems.length) return;
       block.appendChild(grid);
-      groupsContainer.appendChild(block);
+      groupFrag.appendChild(block);
     });
-    if (entries.length <= 1) {
-      nav.classList.add('hidden');
+
+    nav.appendChild(navFrag);
+    groupsContainer.appendChild(groupFrag);
+    gallery.appendChild(nav);
+    gallery.appendChild(groupsContainer);
+    if (entries.length <= 1) nav.classList.add('hidden');
+    if (data.items.length > renderedTotal) {
+      const note = document.createElement('p');
+      note.className = 'hint';
+      note.textContent = `Showing ${renderedTotal} of ${data.items.length} visuals for responsiveness.`;
+      gallery.appendChild(note);
     }
   } catch (err) {
-    gallery.innerHTML = `<p class="error">載入失敗：${err.message}</p>`;
+    gallery.innerHTML = `<p class="error">Failed to load visuals: ${escapeHtml(err.message)}</p>`;
   }
 }
+
 
 // ---------------------------------------------------------------------------
-// Voting / modality analysis
-// ---------------------------------------------------------------------------
-
-const MODAL_DISPLAY = {
-  doppler:   'Doppler',
-  grasp:     'Grasp / R-G',
-  relax:     'Relax / G-R',
-  rest:      'Rest / R1',
-  rest_post: 'Rest post / R2',
-};
-const MODAL_SHORT = {
-  doppler: 'D', grasp: 'G', relax: 'Rel', rest: 'R', rest_post: 'Rp',
-};
-const VOTING_MODAL_MAP = {
-  doppler: 'doppler',
-  Grasp: 'grasp',
-  Relax: 'relax',
-  Rest: 'rest',
-  'Rest post': 'rest_post',
-  D: 'doppler',
-  'G-R': 'relax',
-  'R-G': 'grasp',
-  R1: 'rest',
-  R2: 'rest_post',
-};
-const VOTING_MODALITIES = ['doppler', 'grasp', 'relax', 'rest', 'rest_post'];
-
-function buildSoftVotingAnalysisFromPredictions(predictions) {
-  const subjects = new Map();
-  (predictions || []).forEach((item) => {
-    // Fall back to identity so datasets with arbitrary modality names work too
-    const canonical = VOTING_MODAL_MAP[String(item.entity_id || '')] || String(item.entity_id || '');
-    const subjectId = item.subject_id || '';
-    const prob = clamp01(item.prob_positive);
-    if (!canonical || !subjectId || prob === null) return;
-    if (!subjects.has(subjectId)) {
-      subjects.set(subjectId, {});
-    }
-    subjects.get(subjectId)[canonical] = {
-      prob,
-      true: Number(item.label_true),
-    };
-  });
-
-  // Derive effective modalities from actual data (known ones in order, then rest sorted)
-  const seenModalities = new Set();
-  Array.from(subjects.values()).forEach((subj) => Object.keys(subj).forEach((m) => seenModalities.add(m)));
-  const effectiveModalities = [
-    ...VOTING_MODALITIES.filter((m) => seenModalities.has(m)),
-    ...[...seenModalities].filter((m) => !VOTING_MODALITIES.includes(m)).sort(),
-  ];
-
-  function softVoteResult(modalities) {
-    let correct = 0;
-    let total = 0;
-    const details = [];
-    Array.from(subjects.entries()).sort((a, b) => a[0].localeCompare(b[0])).forEach(([subjectId, subj]) => {
-      const avail = modalities.filter((m) => subj[m]);
-      if (!avail.length) return;
-      const probs = avail.map((m) => subj[m].prob).filter((v) => v !== null && v !== undefined);
-      if (!probs.length) return;
-      const trueLabel = subj[avail[0]].true;
-      const meanProbPositive = probs.reduce((a, b) => a + b, 0) / probs.length;
-      const vote = meanProbPositive >= 0.5 ? 1 : 0;
-      const isCorrect = vote === trueLabel;
-      if (isCorrect) correct += 1;
-      total += 1;
-      details.push({
-        subject_id: subjectId,
-        true_label: trueLabel,
-        vote,
-        mean_prob_positive: meanProbPositive,
-        total_votes: probs.length,
-        correct: isCorrect,
-      });
-    });
-    return {
-      correct,
-      total,
-      accuracy: total ? correct / total : null,
-      details,
-    };
-  }
-
-  const softFive = softVoteResult(effectiveModalities);
-  softFive.modalities = [...effectiveModalities];
-  // C(N, k) combos where k = min(3, N); skip if N <= combo size
-  const comboSize = Math.min(3, effectiveModalities.length);
-  const softTopCombos = [];
-  if (comboSize >= 2 && effectiveModalities.length > comboSize) {
-    for (let i = 0; i < effectiveModalities.length; i += 1) {
-      if (comboSize === 2) {
-        for (let j = i + 1; j < effectiveModalities.length; j += 1) {
-          const combo = [effectiveModalities[i], effectiveModalities[j]];
-          const result = softVoteResult(combo);
-          result.modalities = combo;
-          softTopCombos.push(result);
-        }
-      } else {
-        for (let j = i + 1; j < effectiveModalities.length; j += 1) {
-          for (let k = j + 1; k < effectiveModalities.length; k += 1) {
-            const combo = [effectiveModalities[i], effectiveModalities[j], effectiveModalities[k]];
-            const result = softVoteResult(combo);
-            result.modalities = combo;
-            softTopCombos.push(result);
-          }
-        }
-      }
-    }
-  }
-  softTopCombos.sort((a, b) => ((b.accuracy ?? 0) - (a.accuracy ?? 0)) || (b.correct - a.correct));
-  const softTop10 = softTopCombos.slice(0, 10);
-  return {
-    soft_five_voting: softFive,
-    soft_top_combos: softTop10,
-  };
-}
-
-function renderVotingResultBlock(container, voting, options = {}) {
-  if (!container) return;
-  if (!voting) {
-    container.innerHTML = '<p>無資料</p>';
-    return;
-  }
-  const pct = voting.accuracy !== null ? `${(voting.accuracy * 100).toFixed(0)}%` : '—';
-  const statColor = voting.accuracy === 1 ? '#22c55e' : voting.accuracy === 0 ? '#ef4444' : '#f59e0b';
-  const detailRows = (voting.details || []).map((d) => {
-    const icon = d.correct ? '✅' : '❌';
-    const trueLabel = d.true_label === 1 ? '病患' : '正常';
-    const voteLabel = d.vote === 1 ? '病患' : '正常';
-    const scoreCell = options.soft
-      ? `${((d.mean_prob_positive ?? 0) * 100).toFixed(1)}%`
-      : `${d.votes_for_positive} / ${d.total_votes}`;
-    const scoreHeader = options.soft ? '平均 P(Positive)' : '正票 / 總票';
-    return { row: `<tr>
-        <td>${d.subject_id}</td>
-        <td>${trueLabel}</td>
-        <td style="color:#9ea6c6">${scoreCell}</td>
-        <td>${voteLabel}</td>
-        <td>${icon}</td>
-      </tr>`, scoreHeader };
-  });
-  const scoreHeader = detailRows[0]?.scoreHeader || (options.soft ? '平均 P(Positive)' : '正票 / 總票');
-  container.innerHTML =
-    `<p class="voting-stat" style="color:${statColor}">${pct}
-      <small>(${voting.correct} / ${voting.total} subjects)</small>
-    </p>
-    <table class="voting-subject-table">
-      <thead><tr><th>Subject</th><th>真實</th><th>${scoreHeader}</th><th>投票結果</th><th></th></tr></thead>
-      <tbody>${detailRows.map((d) => d.row).join('')}</tbody>
-    </table>`;
-}
-
-function renderVotingCombosTable(table, combos, options = {}) {
-  if (!table) return;
-  const topCombos = (combos || []).slice(0, 10);
-  if (!topCombos.length) {
-    table.innerHTML = '<tr><td>無資料</td></tr>';
-    return;
-  }
-  const maxComboAcc = Math.max(0.001, ...topCombos.map((c) => c.accuracy ?? 0));
-  const detailHeader = options.soft ? '各受試者平均機率' : '各受試者詳情';
-  const thead = `<tr><th></th><th>組合</th><th>準確率</th><th>正確 / 總數</th><th>${detailHeader}</th></tr>`;
-  const tbody = topCombos.map((c, idx) => {
-    const rank = idx + 1;
-    const rankClass = rank === 1 ? 'rank-1' : rank === 2 ? 'rank-2' : rank === 3 ? 'rank-3' : 'rank-other';
-    const badge = `<span class="rank-badge ${rankClass}">${rank}</span>`;
-    const combo = c.modalities.map((m) => MODAL_SHORT[m] || m).join(' + ');
-    const acc = c.accuracy !== null ? `${(c.accuracy * 100).toFixed(0)}%` : '—';
-    const detail = (c.details || []).map((d) => {
-      const icon = d.correct ? '✅' : '❌';
-      if (options.soft) {
-        return `<span style="margin-right:0.6rem;white-space:nowrap">${d.subject_id}: ${((d.mean_prob_positive ?? 0) * 100).toFixed(1)}% ${icon}</span>`;
-      }
-      return `<span style="margin-right:0.6rem;white-space:nowrap">${d.subject_id}: ${d.votes_for_positive}/${d.total_votes} ${icon}</span>`;
-    }).join('');
-    const rowCls = c.accuracy === maxComboAcc ? 'top-rank' : c.accuracy !== null && c.accuracy < 0.6 ? 'mid-rank' : '';
-    return `<tr class="${rowCls}">
-      <td style="width:2.2rem;padding-right:0.25rem">${badge}</td>
-      <td style="font-weight:${rank <= 3 ? 600 : 400}">${combo}</td>
-      <td>${acc}</td>
-      <td style="color:#9ea6c6">${c.correct} / ${c.total}</td>
-      <td style="font-size:0.82rem;color:#7e86a8">${detail}</td>
-    </tr>`;
-  }).join('');
-  table.innerHTML = thead + tbody;
-}
-
-function renderVotingSection(data) {
-  const section = document.getElementById('voting-section');
-  if (!section) return;
-  if (!data || !data.per_modality || !data.per_modality.length) {
-    section.classList.add('hidden');
-    return;
-  }
-  section.classList.remove('hidden');
-
-  // Hint: which subjects were tested
-  const subjects = new Set();
-  (data.five_voting?.details || []).forEach((d) => subjects.add(d.subject_id));
-  const hint = document.getElementById('voting-subjects-hint');
-  if (hint) hint.textContent = `測試受試者：${[...subjects].sort().join('、')}`;
-
-  // ── Per-modality accuracy table ──
-  const modTable = document.getElementById('voting-modality-table');
-  if (modTable) {
-    const maxAcc = Math.max(0.001, ...data.per_modality.map((m) => m.accuracy ?? 0));
-    const thead = '<tr><th>模態</th><th>正確 / 總數</th><th>準確率</th></tr>';
-    const tbody = data.per_modality.map((m) => {
-      const acc = m.accuracy !== null && m.accuracy !== undefined ? m.accuracy : null;
-      const pct = acc !== null ? `${(acc * 100).toFixed(0)}%` : '—';
-      const barW = acc !== null ? Math.round((acc / maxAcc) * 72) : 0;
-      const barHtml = `<div class="voting-bar-cell"><span>${pct}</span><div class="voting-bar" style="width:${barW}px"></div></div>`;
-      return `<tr>
-        <td>${MODAL_DISPLAY[m.modality] || m.modality}</td>
-        <td style="color:#9ea6c6">${m.correct} / ${m.total}</td>
-        <td>${barHtml}</td>
-      </tr>`;
-    }).join('');
-    modTable.innerHTML = thead + tbody;
-  }
-
-  // ── 5-voting result ──
-  const fiveEl = document.getElementById('voting-five-result');
-  renderVotingResultBlock(fiveEl, data.five_voting, { soft: false });
-  const softFiveEl = document.getElementById('voting-five-soft-result');
-  const softFallback = (!data.soft_five_voting || !data.soft_top_combos)
-    ? buildSoftVotingAnalysisFromPredictions(state.currentClassificationPredictions)
-    : null;
-  renderVotingResultBlock(softFiveEl, data.soft_five_voting || softFallback?.soft_five_voting, { soft: true });
-
-  // ── C(5,3) combos table ──
-  const combosTable = document.getElementById('voting-combos-table');
-  renderVotingCombosTable(combosTable, data.top_combos, { soft: false });
-  const softCombosTable = document.getElementById('voting-soft-combos-table');
-  renderVotingCombosTable(softCombosTable, data.soft_top_combos || softFallback?.soft_top_combos, { soft: true });
-}
 
 async function selectExperiment(expId, options = {}) {
   const target = state.experiments.find((exp) => exp.id === expId);
@@ -2253,109 +2456,155 @@ async function selectExperiment(expId, options = {}) {
     console.warn('Experiment not found in current index', expId);
     return;
   }
+  const token = ++state.latestSelectionToken;
   state.current = target;
-  state.currentView = { mode: 'single', expId: expId, label: '' };
+  state.currentView = { mode: 'single', expId, label: '' };
   renderScheduleNotePanel();
   renderExperiments();
   hideWelcome();
   resetFoldControls();
   hideLosoOverview();
 
-  // Clear voting section while loading
-  const votingSection = document.getElementById('voting-section');
-  if (votingSection) votingSection.classList.add('hidden');
+  const details = document.getElementById('experiment-details');
+  if (details) details.classList.add('is-loading');
 
-  const params = new URLSearchParams({ exp_id: expId });
-  const res = await fetchJSON(`/api/experiments/metrics?${params.toString()}`, { cacheBust: !!options.cacheBust });
+  try {
+    const params = new URLSearchParams({ exp_id: expId });
+    const res = await fetchJSON(`/api/experiments/metrics?${params.toString()}`, { cacheBust: !!options.cacheBust });
+    if (token !== state.latestSelectionToken) return;
 
-  // LOSO aggregated experiment: show folds big table + aggregate charts; click fold to drill down.
-  if (res && res.mode === 'aggregate' && Array.isArray(res.folds) && res.folds.length) {
-    state.currentView = { mode: 'aggregate', expId: expId, label: '' };
-    await renderExperimentPayload(res, null, `${res.experiment?.name || expId}`, { cacheBust: !!options.cacheBust });
-    clearPerVideoTablesAndCharts();
-    showLosoOverview();
-    const subtitle = document.getElementById('loso-subtitle');
-    if (subtitle) subtitle.textContent = `${res.folds.length} folds | 點選 fold 可載入細節`;
-    renderLosoFoldTable(res.folds);
+    if (res && res.mode === 'aggregate' && Array.isArray(res.folds) && res.folds.length) {
+      state.currentView = { mode: 'aggregate', expId, label: '' };
+      await renderExperimentPayload(res, null, `${res.experiment?.name || expId}`, { cacheBust: !!options.cacheBust });
+      if (token !== state.latestSelectionToken) return;
+      clearPerVideoTablesAndCharts();
+      showLosoOverview();
+      const subtitle = document.getElementById('loso-subtitle');
+      if (subtitle) subtitle.textContent = `${res.folds.length} folds. Click a row to inspect that fold.`;
+      renderLosoFoldTable(res.folds);
+      renderLosoChartControls(expId, res.folds);
+      defer(() => updateLosoCharts(expId, res.folds));
 
-    renderLosoChartControls(expId, res.folds);
-    updateLosoCharts(expId, res.folds);
-
-    // Show combined LOSO voting analysis
-    if (res.loso_voting) {
-      renderVotingSection(res.loso_voting);
-    } else if (target.has_classification) {
-      // Fallback: fetch voting from the aggregate voting endpoint
-      try {
-        const vp = new URLSearchParams({ exp_id: expId });
-        const vr = await fetchJSON(`/api/experiments/voting?${vp.toString()}`, { cacheBust: !!options.cacheBust });
-        renderVotingSection(vr);
-      } catch (e) {
-        console.warn('Aggregate voting unavailable:', e);
-      }
-    }
-
-    const table = document.getElementById('loso-fold-table');
-    if (table) {
-      table.querySelectorAll('tr[data-exp-id]').forEach((row) => {
-        row.addEventListener('click', async () => {
-          const foldId = row.getAttribute('data-exp-id');
-          if (!foldId) return;
-          state.currentView = { mode: 'fold', expId: foldId, label: '' };
-          const foldParams = new URLSearchParams({ exp_id: foldId });
-          const foldRes = await fetchJSON(`/api/experiments/metrics?${foldParams.toString()}`, { cacheBust: !!options.cacheBust });
-          // Update per-video tables/charts + visuals for the selected fold
-          await renderDetailSections(foldRes, foldId, { cacheBust: !!options.cacheBust });
-          // Also update the classification section (confusion matrix / predictions) for this fold
-          if (foldRes.classification) {
-            renderClassificationSection(foldRes.classification);
-          }
-          // Load voting for this specific fold
-          try {
-            const fvp = new URLSearchParams({ exp_id: foldId });
-            const fvr = await fetchJSON(`/api/experiments/voting?${fvp.toString()}`, { cacheBust: !!options.cacheBust });
-            renderVotingSection(fvr);
-          } catch (e) {
-            console.warn('Fold voting unavailable:', e);
-          }
-          const subtitle = document.getElementById('loso-subtitle');
-          if (subtitle) subtitle.textContent = `${res.folds.length} folds | 目前檢視：${row.querySelector('td')?.textContent || foldId}`;
+      const table = document.getElementById('loso-fold-table');
+      if (table) {
+        table.querySelectorAll('tr[data-exp-id]').forEach((row) => {
+          row.addEventListener('click', async () => {
+            const foldId = row.getAttribute('data-exp-id');
+            if (!foldId) return;
+            const foldToken = ++state.latestSelectionToken;
+            state.currentView = { mode: 'fold', expId: foldId, label: '' };
+            const foldParams = new URLSearchParams({ exp_id: foldId });
+            const foldRes = await fetchJSON(`/api/experiments/metrics?${foldParams.toString()}`, { cacheBust: !!options.cacheBust });
+            if (foldToken !== state.latestSelectionToken) return;
+            await renderDetailSections(foldRes, foldId, { cacheBust: !!options.cacheBust });
+            if (foldRes.classification) renderClassificationSection(foldRes.classification);
+            const subtitle = document.getElementById('loso-subtitle');
+            if (subtitle) subtitle.textContent = `${res.folds.length} folds. Selected ${row.querySelector('td')?.textContent || foldId}.`;
+          });
         });
-      });
-    }
-  } else {
-    await renderExperimentPayload(res, expId, `${res.experiment?.name || expId}`, { cacheBust: !!options.cacheBust });
-
-    // Fetch and render voting analysis for single (non-aggregate) experiments
-    if (target.has_classification) {
-      try {
-        const votingParams2 = new URLSearchParams({ exp_id: expId });
-        const votingRes = await fetchJSON(`/api/experiments/voting?${votingParams2.toString()}`, { cacheBust: !!options.cacheBust });
-        renderVotingSection(votingRes);
-      } catch (e) {
-        console.warn('Voting analysis unavailable:', e);
-        if (votingSection) votingSection.classList.add('hidden');
       }
+    } else {
+      await renderExperimentPayload(res, expId, `${res.experiment?.name || expId}`, { cacheBust: !!options.cacheBust });
+      if (token !== state.latestSelectionToken) return;
     }
+    renderGroupOverview();
+  } finally {
+    if (details) details.classList.remove('is-loading');
   }
-
-  renderGroupOverview();
 }
+
 
 async function init() {
   ensureScheduleNotePanel();
+  configureChartTheme();
   setupDownloadButtons();
   setupDataExportButtons();
+
+  const groupList = document.getElementById('group-list');
+  if (groupList) {
+    groupList.addEventListener('click', (event) => {
+      const item = event.target.closest('li[data-key]');
+      if (item) selectGroup(item.dataset.key);
+    });
+  }
+
+  const experimentList = document.getElementById('experiment-list');
+  if (experimentList) {
+    experimentList.addEventListener('click', (event) => {
+      const item = event.target.closest('li[data-id]');
+      if (item) selectExperiment(item.dataset.id);
+    });
+  }
+
+  const compareGrid = document.getElementById('compare-grid');
+  if (compareGrid) {
+    compareGrid.addEventListener('click', (event) => {
+      const card = event.target.closest('.compare-card[data-id]');
+      if (card) selectExperiment(card.dataset.id);
+    });
+  }
+
+  const overviewHighlights = document.getElementById('overview-highlights');
+  if (overviewHighlights) {
+    overviewHighlights.addEventListener('click', (event) => {
+      const card = event.target.closest('.overview-highlight[data-id]');
+      if (card) selectExperiment(card.dataset.id);
+    });
+  }
+
+  const compareTable = document.getElementById('compare-table');
+  if (compareTable) {
+    compareTable.addEventListener('click', (event) => {
+      const row = event.target.closest('tr[data-exp-id]');
+      if (row) selectExperiment(row.dataset.expId);
+    });
+  }
+
+  const copyOverviewCsv = document.getElementById('copy-overview-csv');
+  if (copyOverviewCsv) {
+    copyOverviewCsv.addEventListener('click', async () => {
+      if (!state.currentOverviewCsv) {
+        alert('No overview table data to copy');
+        return;
+      }
+      try {
+        await copyTextToClipboard(state.currentOverviewCsv);
+        const original = copyOverviewCsv.textContent;
+        copyOverviewCsv.textContent = 'Copied';
+        window.setTimeout(() => {
+          copyOverviewCsv.textContent = original || 'Copy CSV';
+        }, 1200);
+      } catch (err) {
+        console.error(err);
+        alert('Copy failed: ' + err.message);
+      }
+    });
+  }
+
+  const featureImportanceMode = document.getElementById('classification-fi-mode');
+  if (featureImportanceMode) {
+    featureImportanceMode.addEventListener('click', (event) => {
+      const button = event.target.closest('button[data-fi-mode]');
+      if (!button) return;
+      state.featureImportanceMode = button.dataset.fiMode === 'detail' ? 'detail' : 'top';
+      renderFeatureImportanceSection(state.currentFeatureImportance);
+    });
+  }
+
   await loadExperiments();
+
   const search = document.getElementById('search');
   if (search) {
-    search.addEventListener('input', (e) => applySearch(e.target.value));
+    search.addEventListener('input', (e) => {
+      if (state.searchTimer) clearTimeout(state.searchTimer);
+      const value = e.target.value;
+      state.searchTimer = setTimeout(() => applySearch(value), 140);
+    });
   }
+
   const noteInput = document.getElementById('schedule-note-input');
   if (noteInput) {
-    noteInput.addEventListener('input', () => {
-      queueScheduleNoteAutosave();
-    });
+    noteInput.addEventListener('input', queueScheduleNoteAutosave);
     noteInput.addEventListener('blur', () => {
       if (state.noteAutosaveTimer) {
         clearTimeout(state.noteAutosaveTimer);
@@ -2370,11 +2619,17 @@ async function init() {
       }
     });
   }
+
   const refreshBtn = document.getElementById('refresh-btn');
   if (refreshBtn) {
     refreshBtn.addEventListener('click', async () => {
-      await fetchJSON('/api/experiments/refresh', { method: 'POST' });
-      await loadExperiments({ cacheBust: true });
+      refreshBtn.disabled = true;
+      try {
+        await fetchJSON('/api/experiments/refresh', { method: 'POST' });
+        await loadExperiments({ cacheBust: true });
+      } finally {
+        refreshBtn.disabled = false;
+      }
     });
   }
 
@@ -2383,7 +2638,7 @@ async function init() {
     forceRefreshBtn.addEventListener('click', async () => {
       forceRefreshBtn.disabled = true;
       const originalText = forceRefreshBtn.textContent;
-      forceRefreshBtn.textContent = '刷新中…';
+      forceRefreshBtn.textContent = 'Refreshing';
       try {
         await forceRefreshViewer();
       } finally {
@@ -2394,7 +2649,8 @@ async function init() {
   }
 }
 
+
 init().catch((err) => {
   console.error(err);
-  alert('初始化失敗：' + err.message);
+  alert('Viewer failed to initialize: ' + err.message);
 });

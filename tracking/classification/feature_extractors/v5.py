@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import os
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -43,6 +44,39 @@ TAB_V5_LITE_TEXTURE_DIM: int = TAB_V5_LITE_TOTAL_DIM - len(TAB_V5_LITE_MOTION_KE
 
 _MOMENT_PIPELINE_CACHE: Dict[Tuple[str, str], Any] = {}
 _MOTION_MODES = {"freeze", "learnable", "pretrain"}
+
+
+def _release_torch_module_v5(module: Any) -> None:
+    if module is None or torch is None:
+        return
+    try:
+        eval_fn = getattr(module, "eval", None)
+        if callable(eval_fn):
+            eval_fn()
+    except Exception:
+        pass
+    try:
+        to_fn = getattr(module, "to", None)
+        if callable(to_fn):
+            to_fn("cpu")
+    except Exception:
+        pass
+
+
+def clear_moment_pipeline_cache() -> int:
+    released = 0
+    for _cache_key, model in list(_MOMENT_PIPELINE_CACHE.items()):
+        _release_torch_module_v5(model)
+        released += 1
+    _MOMENT_PIPELINE_CACHE.clear()
+    gc.collect()
+    if torch is not None:
+        try:
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+    return released
 
 
 def _resample_centers_v5(
@@ -795,6 +829,24 @@ class MotionStaticV5FeatureExtractor(TrajectoryFeatureExtractor):
         self._tex_pca_components = state.get("tex_pca_components")
         self._feat_mean = state.get("feat_mean")
         self._feat_std = state.get("feat_std")
+
+    def release_resources(self, *, clear_global_moment_cache: bool = False) -> None:
+        if self._texture_wrapper is not None:
+            _release_torch_module_v5(self._texture_wrapper)
+            self._texture_wrapper = None
+        if self._motion_wrapper is not None:
+            _release_torch_module_v5(self._motion_wrapper)
+            self._motion_wrapper = None
+        self._moment_pipeline = None
+        if clear_global_moment_cache:
+            clear_moment_pipeline_cache()
+        gc.collect()
+        if torch is not None:
+            try:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
 
 
 @register_feature_extractor("tab_v5_lite")

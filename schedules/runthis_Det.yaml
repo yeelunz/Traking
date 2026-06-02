@@ -1,0 +1,145 @@
+queue:
+  - label: "00_defs"
+    config:
+      seed: 42
+
+      dataset: &dataset_jp_all_5fold
+        root: "C:\\Users\\User\\Desktop\\code\\Traking\\dataset\\jp_all_20260522"
+        split:
+          method: kfold
+          loso: false
+          ratios: [0.8, 0.2]
+          k_fold: 5
+
+      experiments: []
+
+      evaluation: &evaluation_detection_only
+        evaluator: BasicEvaluator
+        restrict_to_gt_frames: true
+        visualize:
+          enabled: true
+          samples: 12
+          strategy: even_spread
+          include_detection: true
+          include_segmentation: false
+          ensure_first_last: true
+
+      output: &output_detection_only
+        results_root: "results/jp_all_det_large_5fold_runthis_Det"
+
+      detector_yolo11l: &detector_yolo11l
+        weights: models/detection/yolo11l.pt
+        conf: 0.25
+        iou: 0.5
+        imgsz: 640
+        device: cuda
+        classes: null
+        max_det: 100
+        fallback_last_prediction: true
+        train_enabled: true
+        epochs: 30
+        batch: 8
+        lr0: 0.01
+        patience: 50
+        workers: 2
+        include_empty_frames: false
+        force_cpu_if_no_cuda: true
+
+      detector_yolo26l: &detector_yolo26l
+        weights: models/detection/yolo26l.pt
+        conf: 0.25
+        iou: 0.5
+        imgsz: 640
+        device: cuda
+        classes: null
+        max_det: 100
+        fallback_last_prediction: true
+        train_enabled: true
+        epochs: 30
+        batch: 8
+        lr0: 0.01
+        patience: 50
+        workers: 2
+        include_empty_frames: false
+        force_cpu_if_no_cuda: true
+
+      detector_rtdetrv2_l: &detector_rtdetrv2_l
+        weights: rtdetr-l.pt
+        conf: 0.25
+        iou: 0.5
+        imgsz: 640
+        device: cuda
+        classes: null
+        max_det: 100
+        fallback_last_prediction: true
+        train_enabled: true
+        epochs: 30
+        batch: 8
+        lr0: 0.01
+        patience: 50
+        workers: 2
+        include_empty_frames: false
+        force_cpu_if_no_cuda: true
+
+      pipeline_clahe_yolo11l: &pipeline_clahe_yolo11l
+        - type: preproc
+          name: CLAHE
+          params: {}
+        - type: model
+          name: YOLOv11
+          params: *detector_yolo11l
+
+      pipeline_clahe_yolo26l: &pipeline_clahe_yolo26l
+        - type: preproc
+          name: CLAHE
+          params: {}
+        - type: model
+          name: YOLOv11
+          params: *detector_yolo26l
+
+      pipeline_clahe_rtdetrv2_l: &pipeline_clahe_rtdetrv2_l
+        - type: preproc
+          name: CLAHE
+          params: {}
+        - type: model
+          name: RTDETRv2
+          params: *detector_rtdetrv2_l
+
+      label_file: &label_file
+        "C:\\Users\\User\\Desktop\\code\\Traking\\dataset\\jp_all_20260522\\ann.txt"
+
+  - label: "01_yolo11l_detection"
+    config:
+      seed: 42
+      dataset: *dataset_jp_all_5fold
+      evaluation: *evaluation_detection_only
+      output: *output_detection_only
+      experiments:
+        - name: "det_yolo11l_clahe_5fold"
+          preproc_scheme: "A"
+          detection_only: true
+          pipeline: *pipeline_clahe_yolo11l
+
+  - label: "02_yolo26l_detection"
+    config:
+      seed: 42
+      dataset: *dataset_jp_all_5fold
+      evaluation: *evaluation_detection_only
+      output: *output_detection_only
+      experiments:
+        - name: "det_yolo26l_clahe_5fold"
+          preproc_scheme: "A"
+          detection_only: true
+          pipeline: *pipeline_clahe_yolo26l
+
+  - label: "03_rtdetrv2_l_detection"
+    config:
+      seed: 42
+      dataset: *dataset_jp_all_5fold
+      evaluation: *evaluation_detection_only
+      output: *output_detection_only
+      experiments:
+        - name: "det_rtdetrv2_l_clahe_5fold"
+          preproc_scheme: "A"
+          detection_only: true
+          pipeline: *pipeline_clahe_rtdetrv2_l
